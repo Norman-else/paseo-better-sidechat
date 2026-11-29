@@ -6,6 +6,7 @@ import {
   BUILTIN_PROVIDER_SVGS,
   CLAUDE_ICON_SVG,
   CODEX_ICON_SVG,
+  composerToolbarGeometry,
   formatContextUsageSummary,
   formatPaseoTokenCount,
   formatProviderLabel,
@@ -14,9 +15,12 @@ import {
   formatShortModeLabel,
   formatShortThinkingLabel,
   formatUsageResetCountdown,
+  resolveComposerControlDensity,
+  resolveComposerControlPresentation,
   resolveContextUsageRatio,
   resolveEffectiveProviderMode,
   resolveModeIconName,
+  resolveModelTriggerLabels,
   resolveProviderIconSvg,
   resolveToolbarDensity,
   resolveUsageWindowMetrics,
@@ -181,9 +185,113 @@ test("resolveContextUsageRatio, formatContextUsageSummary, and resolveToolbarDen
     }),
     "Context: 48k / 200k (24%) · $0.14",
   );
-  assert.equal(resolveToolbarDensity(480, false), "full");
-  assert.equal(resolveToolbarDensity(390, false), "condensed");
-  assert.equal(resolveToolbarDensity(320, false), "iconOnly");
+  assert.equal(resolveToolbarDensity(580, false), "full");
+  assert.equal(resolveToolbarDensity(480, false), "condensed");
+  assert.equal(resolveToolbarDensity(390, false), "tight");
+  assert.equal(resolveToolbarDensity(280, false), "compact");
+  assert.equal(resolveToolbarDensity(200, false), "iconOnly");
+  assert.equal(resolveToolbarDensity(390, true), "compact");
+});
+
+test("Paseo 5-tier composer control density, foldControls, aggregateFeatures, and model+thinking trigger labels match official Paseo", () => {
+  const pointerGeometry = composerToolbarGeometry(false);
+  const touchGeometry = composerToolbarGeometry(true);
+  const fullControls = {
+    hasModel: true,
+    hasThinking: true,
+    hasMode: true,
+    features: [{ type: "toggle" as const }],
+    extraItemsWidth: 28,
+  };
+
+  // Wide desktop fits all controls inline (`full`)
+  assert.equal(
+    resolveComposerControlDensity({
+      availableWidth: 460,
+      currentDensity: "full",
+      controls: fullControls,
+      geometry: pointerGeometry,
+    }),
+    "full",
+  );
+
+  // Medium desktop drops carets & aggregates secondary features (`condensed`)
+  const condensed = resolveComposerControlDensity({
+    availableWidth: 320,
+    currentDensity: "full",
+    controls: fullControls,
+    geometry: pointerGeometry,
+  });
+  assert.equal(condensed, "condensed");
+  assert.equal(resolveComposerControlPresentation(condensed).aggregateFeatures, true);
+  assert.equal(resolveComposerControlPresentation(condensed).foldControls, false);
+
+  // Standard 380-420px desktop sidebar (~240px available slot) uses icon-only thinking/mode (`tight`)
+  const tight = resolveComposerControlDensity({
+    availableWidth: 220,
+    currentDensity: "condensed",
+    controls: fullControls,
+    geometry: pointerGeometry,
+  });
+  assert.equal(tight, "tight");
+  assert.equal(resolveComposerControlPresentation(tight).showModeLabel, false);
+  assert.equal(resolveComposerControlPresentation(tight).foldControls, false);
+
+  // Narrow sidebar or ANY compact/touch screen folds controls into `[Model Thinking]` (`compact`)
+  const mobileCompact = resolveComposerControlDensity({
+    availableWidth: 210,
+    currentDensity: "compact",
+    controls: fullControls,
+    geometry: touchGeometry,
+    minimumDensity: "compact",
+  });
+  assert.equal(mobileCompact, "compact");
+  assert.deepEqual(resolveComposerControlPresentation(mobileCompact), {
+    showCarets: false,
+    showModelLabel: true,
+    showThinkingLabel: true,
+    showModeLabel: false,
+    aggregateFeatures: true,
+    foldControls: true,
+  });
+
+  // Ultra-narrow (< ~92px) falls back to `iconOnly`
+  assert.equal(
+    resolveComposerControlDensity({
+      availableWidth: 64,
+      currentDensity: "compact",
+      controls: fullControls,
+      geometry: touchGeometry,
+      minimumDensity: "compact",
+    }),
+    "iconOnly",
+  );
+
+  // `resolveModelTriggerLabels` shows `Fable 5.2 High` when fitting and drops `High` when tight
+  assert.equal(
+    resolveModelTriggerLabels({
+      hasThinking: true,
+      availableWidth: 200,
+      fullWidth: 142,
+    }),
+    "modelAndThinking",
+  );
+  assert.equal(
+    resolveModelTriggerLabels({
+      hasThinking: true,
+      availableWidth: 120,
+      fullWidth: 142,
+    }),
+    "model",
+  );
+  assert.equal(
+    resolveModelTriggerLabels({
+      hasThinking: false,
+      availableWidth: 220,
+      fullWidth: 110,
+    }),
+    "model",
+  );
 });
 
 test("Paseo context window popover token, cost, quota bar, and reset countdown formatters match Paseo", () => {

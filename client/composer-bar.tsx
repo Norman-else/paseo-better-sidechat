@@ -7,7 +7,7 @@ import type {
   JsonValue,
 } from "@getpaseo/protocol/agent-types";
 import { useQuery } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type DerivedPalette,
@@ -39,9 +39,14 @@ import {
   type ClientSlashCommandAction,
 } from "../shared/autocomplete";
 import {
+  composerToolbarGeometry,
+  type ComposerFeatureDescriptor,
+  type ComposerToolbarDensity,
   formatShortModelLabel,
   formatShortModeLabel,
   formatShortThinkingLabel,
+  resolveComposerControlDensity,
+  resolveComposerControlPresentation,
   resolveModeIconName,
   resolveProviderIconSvg,
   resolveToolbarDensity,
@@ -59,6 +64,10 @@ import {
   AttachmentPickerPopover,
   type SearchableAttachmentOption,
 } from "./attachment-picker-popover";
+import {
+  AggregatedFeaturesControl,
+  CompactAgentControlsSheet,
+} from "./compact-agent-controls-sheet";
 import {
   ComposerAutocompletePopover,
   type ComposerAutocompleteOption,
@@ -242,6 +251,8 @@ export function SidechatComposerBar({
   const [thinkingMenuOpen, setThinkingMenuOpen] = useState(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [openSelectOptionKey, setOpenSelectOptionKey] = useState<string | null>(null);
+  const [featuresMenuOpen, setFeaturesMenuOpen] = useState(false);
+  const [compactControlsOpen, setCompactControlsOpen] = useState(false);
 
   useEffect(() => {
     onUploadingCountChange?.(pendingUploadNames.length);
@@ -254,7 +265,7 @@ export function SidechatComposerBar({
     return () => clearTimeout(timer);
   }, [pickerQuery]);
 
-  // Paseo exact composer & toolbar geometry tokens (`MOD 3390` + `MOD 4966` + `MOD 4990`)
+  // Paseo exact composer & toolbar geometry tokens (`MOD 1409` + `MOD 4153` + `MOD 5099` + `MOD 5173`)
   const toolbarControlHeight = isTouch ? 44 : 28;
   const discSize = isTouch ? 36 : 28;
   const controlGap = isTouch ? 0 : 4;
@@ -268,8 +279,86 @@ export function SidechatComposerBar({
   const toolbarLeadingOverhang = isTouch ? 9 : 6;
   const toolbarTrailingOverhang = isTouch ? 8 : 6;
   const labelFontSize = Math.max(12, appearance.uiBaseFontSize);
-  const density = resolveToolbarDensity(panelWidth, isTouch);
   const compact = isTouch || panelWidth < 460;
+
+  // Paseo 5-tier measured toolbar density (`full` -> `condensed` -> `tight` -> `compact` -> `iconOnly`)
+  const minimumDensity: ComposerToolbarDensity = isTouch ? "compact" : "full";
+  const toolbarGeometry = useMemo(() => composerToolbarGeometry(isTouch), [isTouch]);
+  const [density, setDensity] = useState<ComposerToolbarDensity>(() =>
+    resolveToolbarDensity(panelWidth, isTouch),
+  );
+  const densityRef = useRef<ComposerToolbarDensity>(density);
+  densityRef.current = density;
+  const measuredControlsWidthRef = useRef<number | null>(null);
+
+  const featureDescriptors = useMemo<ComposerFeatureDescriptor[]>(
+    () =>
+      optionControls.map((ctrl) => {
+        if (ctrl.type === "toggle") return { type: "toggle" };
+        if (ctrl.desktopTrigger === "icon") return { type: "select", label: null };
+        const rawVal = effectiveOptions[ctrl.key];
+        const activeVal =
+          typeof rawVal === "string"
+            ? rawVal
+            : (ctrl.defaultValue ?? ctrl.choices[0]?.value ?? "");
+        const activeChoice = ctrl.choices.find((c) => c.value === activeVal);
+        return { type: "select", label: activeChoice?.label ?? ctrl.label };
+      }),
+    [optionControls, effectiveOptions],
+  );
+
+  const controlsDescriptor = useMemo(
+    () => ({
+      hasModel: modelMenuOptions.length > 0,
+      hasThinking: thinkingMenuOptions.length > 0,
+      hasMode: modeMenuOptions.length > 0,
+      features: featureDescriptors,
+      extraItemsWidth: hasMainAgent ? discSize : 0,
+    }),
+    [
+      modelMenuOptions.length,
+      thinkingMenuOptions.length,
+      modeMenuOptions.length,
+      featureDescriptors,
+      hasMainAgent,
+      discSize,
+    ],
+  );
+
+  const recomputeToolbarDensity = useCallback(
+    (availableWidth: number) => {
+      const next = resolveComposerControlDensity({
+        availableWidth,
+        currentDensity: densityRef.current,
+        controls: controlsDescriptor,
+        geometry: toolbarGeometry,
+        minimumDensity,
+      });
+      if (next !== densityRef.current) {
+        const prevFolded = resolveComposerControlPresentation(densityRef.current).foldControls;
+        const nextFolded = resolveComposerControlPresentation(next).foldControls;
+        if (prevFolded !== nextFolded) {
+          setModelMenuOpen(false);
+          setThinkingMenuOpen(false);
+          setModeMenuOpen(false);
+          setOpenSelectOptionKey(null);
+          setFeaturesMenuOpen(false);
+          setCompactControlsOpen(false);
+        }
+        densityRef.current = next;
+        setDensity(next);
+      }
+    },
+    [controlsDescriptor, toolbarGeometry, minimumDensity],
+  );
+
+  useEffect(() => {
+    const fallbackWidth = Math.max(
+      0,
+      Math.min(panelWidth, appearance.contentMaxWidth) - 64 - discSize * 3 - (isTouch ? 8 : 16),
+    );
+    recomputeToolbarDensity(measuredControlsWidthRef.current ?? fallbackWidth);
+  }, [panelWidth, appearance.contentMaxWidth, discSize, isTouch, recomputeToolbarDensity]);
   const [inputSurfaceWidth, setInputSurfaceWidth] = useState(() =>
     Math.max(160, Math.min(panelWidth, appearance.contentMaxWidth) - 64),
   );
@@ -547,8 +636,23 @@ export function SidechatComposerBar({
   const shortMode = formatShortModeLabel(effectiveModeId, selectedModeRawLabel);
   const modeIcon = resolveModeIconName(effectiveModeId, selectedModeIconName);
 
-  const showThinkingLabel = density === "full";
-  const showModeLabel = density !== "iconOnly";
+  const presentation = resolveComposerControlPresentation(density);
+  const showCarets = presentation.showCarets;
+  const showThinkingLabel = presentation.showThinkingLabel;
+  const showModeLabel = presentation.showModeLabel;
+  const hasSecondaryFeatures = optionControls.length > 0 || hasMainAgent;
+  const hasAnyAgentControls =
+    modelMenuOptions.length > 0 ||
+    thinkingMenuOptions.length > 0 ||
+    modeMenuOptions.length > 0 ||
+    hasSecondaryFeatures;
+  const anyAgentPopoverOpen =
+    modelMenuOpen ||
+    thinkingMenuOpen ||
+    modeMenuOpen ||
+    openSelectOptionKey !== null ||
+    featuresMenuOpen ||
+    compactControlsOpen;
 
   const hasFloatingPillRow =
     (hasMainAgent && shouldAttachMainContext) || Boolean(candidateSelection && !attachedQuote);
@@ -1324,423 +1428,638 @@ export function SidechatComposerBar({
                 gap: 4,
               }}
             >
-              {/* Left Controls */}
+              {/* Left Controls (`MOD 5172` `leftButtonGroup` + `MOD 5099` `agent-controls-toolbar`) */}
               <View
                 style={{
-                  flex: 1,
+                  flexGrow: 1,
+                  flexShrink: 1,
                   minWidth: 0,
                   flexDirection: "row",
                   alignItems: "center",
                   gap: controlGap,
                 }}
               >
-            {/* 1. Paseo `+` Attachment Menu + Searchable Issue/PR & Plugin Resource Picker */}
-            <View style={{ position: "relative", zIndex: plusMenuOpen || activePicker ? 55 : 1 }}>
-              <PopoverMenu
-                sheetTitle={t("addAttachment")}
-                open={plusMenuOpen}
-                onOpenChange={setPlusMenuOpen}
-                placement="top"
-                theme={theme}
-                compact={compact}
-                uiFontSize={appearance.uiBaseFontSize}
-                iconSize={16}
-                minWidth={204}
-                options={plusMenuOptions}
-                trigger={
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={t("addAttachment")}
-                    onPress={() => {
+                {/* 1. Paseo `+` Attachment Menu + Searchable Issue/PR & Plugin Resource Picker */}
+                <View
+                  style={{
+                    position: "relative",
+                    flexShrink: 0,
+                    marginRight: isTouch ? -2 : 0,
+                    zIndex: plusMenuOpen || activePicker ? 55 : 1,
+                  }}
+                >
+                  <PopoverMenu
+                    sheetTitle={t("addAttachment")}
+                    open={plusMenuOpen}
+                    onOpenChange={setPlusMenuOpen}
+                    placement="top"
+                    theme={theme}
+                    compact={compact}
+                    uiFontSize={appearance.uiBaseFontSize}
+                    iconSize={16}
+                    minWidth={204}
+                    options={plusMenuOptions}
+                    trigger={
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={t("addAttachment")}
+                        onPress={() => {
+                          setActivePicker(null);
+                          setPlusMenuOpen((v) => !v);
+                        }}
+                        style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+                          {
+                            width: discSize,
+                            height: discSize,
+                            borderRadius: 999,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            backgroundColor:
+                              plusMenuOpen || Boolean(activePicker) || pressed || hovered
+                                ? colors.surface2
+                                : "transparent",
+                          },
+                          pointerCursorStyle,
+                        ]}
+                      >
+                        <Icon
+                          name="Plus"
+                          size={isTouch ? 20 : glyphSize + 1}
+                          color={
+                            isTouch || plusMenuOpen || Boolean(activePicker) || attachments.length > 0
+                              ? colors.foreground
+                              : colors.foregroundMuted
+                          }
+                        />
+                      </Pressable>
+                    }
+                  />
+
+                  <AttachmentPickerPopover
+                    open={Boolean(activePicker)}
+                    title={
+                      activePicker?.kind === "plugin"
+                        ? activePicker.source.pickerTitle
+                        : forgePresentation.isMergeRequest
+                          ? t("addIssueOrMr")
+                          : t("addIssueOrPr")
+                    }
+                    searchPlaceholder={
+                      activePicker?.kind === "plugin"
+                        ? activePicker.source.searchPlaceholder
+                        : forgePresentation.isMergeRequest
+                          ? t("searchIssueOrMrPlaceholder")
+                          : t("searchIssueOrPrPlaceholder")
+                    }
+                    query={pickerQuery}
+                    onChangeQuery={setPickerQuery}
+                    isFetching={
+                      activePicker?.kind === "plugin"
+                        ? pluginSearchQuery.isFetching
+                        : forgeSearchQuery.isFetching
+                    }
+                    errorMessage={
+                      activePicker?.kind === "plugin"
+                        ? (pluginSearchQuery.data?.error ??
+                            (pluginSearchQuery.error instanceof Error
+                              ? pluginSearchQuery.error.message
+                              : null))
+                        : (forgeSearchQuery.data?.error ??
+                            (forgeSearchQuery.error instanceof Error
+                              ? forgeSearchQuery.error.message
+                              : null))
+                    }
+                    searchingLabel={t("pickerSearching")}
+                    noResultsLabel={t("pickerNoResults")}
+                    options={pickerOptions}
+                    onClose={() => {
                       setActivePicker(null);
-                      setPlusMenuOpen((v) => !v);
+                      setPickerQuery("");
+                      setDebouncedQuery("");
                     }}
-                    style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                      {
-                        width: discSize,
-                        height: discSize,
-                        borderRadius: 999,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        backgroundColor:
-                          plusMenuOpen || Boolean(activePicker) || pressed || hovered
-                            ? colors.surface2
-                            : "transparent",
-                      },
-                      pointerCursorStyle,
-                    ]}
-                  >
-                    <Icon
-                      name="Plus"
-                      size={glyphSize + 1}
-                      color={
-                        plusMenuOpen || Boolean(activePicker) || attachments.length > 0
-                          ? colors.foreground
-                          : colors.foregroundMuted
+                    theme={theme}
+                    compact={compact}
+                    uiFontSize={appearance.uiBaseFontSize}
+                    panelWidth={panelWidth}
+                  />
+                </View>
+
+                {/* 2. Measured Agent Controls Container (`MOD 5099`: `overflow: "hidden"` when closed so controls never bleed over Send) */}
+                {hasAnyAgentControls ? (
+                  <View
+                    onLayout={(e) => {
+                      const w = e.nativeEvent.layout.width;
+                      if (w > 0) {
+                        measuredControlsWidthRef.current = w;
+                        recomputeToolbarDensity(w);
                       }
-                    />
-                  </Pressable>
-                }
-              />
-
-              <AttachmentPickerPopover
-                open={Boolean(activePicker)}
-                title={
-                  activePicker?.kind === "plugin"
-                    ? activePicker.source.pickerTitle
-                    : forgePresentation.isMergeRequest
-                      ? t("addIssueOrMr")
-                      : t("addIssueOrPr")
-                }
-                searchPlaceholder={
-                  activePicker?.kind === "plugin"
-                    ? activePicker.source.searchPlaceholder
-                    : forgePresentation.isMergeRequest
-                      ? t("searchIssueOrMrPlaceholder")
-                      : t("searchIssueOrPrPlaceholder")
-                }
-                query={pickerQuery}
-                onChangeQuery={setPickerQuery}
-                isFetching={
-                  activePicker?.kind === "plugin"
-                    ? pluginSearchQuery.isFetching
-                    : forgeSearchQuery.isFetching
-                }
-                errorMessage={
-                  activePicker?.kind === "plugin"
-                    ? (pluginSearchQuery.data?.error ??
-                        (pluginSearchQuery.error instanceof Error
-                          ? pluginSearchQuery.error.message
-                          : null))
-                    : (forgeSearchQuery.data?.error ??
-                        (forgeSearchQuery.error instanceof Error
-                          ? forgeSearchQuery.error.message
-                          : null))
-                }
-                searchingLabel={t("pickerSearching")}
-                noResultsLabel={t("pickerNoResults")}
-                options={pickerOptions}
-                onClose={() => {
-                  setActivePicker(null);
-                  setPickerQuery("");
-                  setDebouncedQuery("");
-                }}
-                theme={theme}
-                compact={compact}
-                uiFontSize={appearance.uiBaseFontSize}
-                panelWidth={panelWidth}
-              />
-            </View>
-
-            {/* 2. Universal Provider + Model Selector Pill */}
-            {modelMenuOptions.length > 0 ? (
-              <PopoverMenu
-                title={t("modelLabel")}
-                open={modelMenuOpen}
-                onOpenChange={setModelMenuOpen}
-                placement="top"
-                theme={theme}
-                compact={compact}
-                uiFontSize={appearance.uiBaseFontSize}
-                options={modelMenuOptions}
-                trigger={
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`${t("modelLabel")}: ${shortModel}`}
-                    onPress={() => setModelMenuOpen((v) => !v)}
-                    style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                      {
-                        height: discSize,
-                        maxWidth: density === "iconOnly" ? 115 : 152,
-                        paddingHorizontal: 8,
-                        borderRadius: 999,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 5,
-                        backgroundColor:
-                          modelMenuOpen || pressed || hovered ? colors.surface2 : "transparent",
-                      },
-                      pointerCursorStyle,
-                    ]}
+                    }}
+                    style={{
+                      minWidth: 0,
+                      flexGrow: 1,
+                      flexShrink: 1,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: controlGap,
+                      overflow: anyAgentPopoverOpen ? "visible" : "hidden",
+                      zIndex: anyAgentPopoverOpen ? 45 : 1,
+                    }}
                   >
-                    {resolvedProviderSvg ? (
-                      <Icon
-                        icon={{ svg: resolvedProviderSvg }}
-                        size={glyphSize - 1}
-                        color={colors.foregroundMuted}
+                    {presentation.foldControls ? (
+                      <CompactAgentControlsSheet
+                        open={compactControlsOpen}
+                        onOpenChange={setCompactControlsOpen}
+                        theme={theme}
+                        palette={palette}
+                        compact={compact}
+                        isTouch={isTouch}
+                        panelWidth={panelWidth}
+                        discSize={discSize}
+                        glyphSize={glyphSize}
+                        labelFontSize={labelFontSize}
+                        uiFontSize={appearance.uiBaseFontSize}
+                        showModelLabel={presentation.showModelLabel}
+                        t={t}
+                        resolvedProviderSvg={resolvedProviderSvg}
+                        shortModel={shortModel}
+                        modelMenuOptions={modelMenuOptions}
+                        hasThinking={thinkingMenuOptions.length > 0}
+                        shortThinking={shortThinking}
+                        thinkingMenuOptions={thinkingMenuOptions}
+                        hasMode={modeMenuOptions.length > 0}
+                        shortMode={shortMode}
+                        modeIcon={modeIcon}
+                        modeMenuOptions={modeMenuOptions}
+                        optionControls={optionControls}
+                        effectiveOptions={effectiveOptions}
+                        onSetOption={onSetOption}
+                        hasMainAgent={hasMainAgent}
+                        shouldAttachMainContext={shouldAttachMainContext}
+                        onToggleMainContext={onToggleMainContext}
                       />
                     ) : (
-                      <Icon name="Cpu" size={glyphSize - 1} color={colors.foregroundMuted} />
+                      <>
+                        {/* 2a. Universal Provider + Model Selector Pill */}
+                        {modelMenuOptions.length > 0 ? (
+                          <PopoverMenu
+                            title={t("modelLabel")}
+                            open={modelMenuOpen}
+                            onOpenChange={setModelMenuOpen}
+                            placement="top"
+                            theme={theme}
+                            compact={compact}
+                            uiFontSize={appearance.uiBaseFontSize}
+                            options={modelMenuOptions}
+                            containerStyle={{ minWidth: 0, flexShrink: 1 }}
+                            trigger={
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={`${t("modelLabel")}: ${shortModel}`}
+                                onPress={() => setModelMenuOpen((v) => !v)}
+                                style={({
+                                  pressed,
+                                  hovered,
+                                }: {
+                                  pressed: boolean;
+                                  hovered?: boolean;
+                                }) => [
+                                  {
+                                    height: discSize,
+                                    minWidth: 0,
+                                    flexShrink: 1,
+                                    maxWidth: 164,
+                                    paddingHorizontal: 8,
+                                    borderRadius: 999,
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    gap: 5,
+                                    backgroundColor:
+                                      modelMenuOpen || pressed || hovered
+                                        ? colors.surface2
+                                        : "transparent",
+                                  },
+                                  pointerCursorStyle,
+                                ]}
+                              >
+                                {resolvedProviderSvg ? (
+                                  <Icon
+                                    icon={{ svg: resolvedProviderSvg }}
+                                    size={glyphSize - 1}
+                                    color={colors.foregroundMuted}
+                                  />
+                                ) : (
+                                  <Icon
+                                    name="Cpu"
+                                    size={glyphSize - 1}
+                                    color={colors.foregroundMuted}
+                                  />
+                                )}
+                                <Text
+                                  numberOfLines={1}
+                                  ellipsizeMode="tail"
+                                  style={{
+                                    minWidth: 0,
+                                    flexShrink: 1,
+                                    fontSize: labelFontSize,
+                                    color: modelMenuOpen
+                                      ? colors.foreground
+                                      : colors.foregroundMuted,
+                                  }}
+                                >
+                                  {shortModel}
+                                </Text>
+                                {showCarets ? (
+                                  <Icon
+                                    name="ChevronDown"
+                                    size={caretSize}
+                                    color={colors.foregroundMuted}
+                                  />
+                                ) : null}
+                              </Pressable>
+                            }
+                          />
+                        ) : null}
+
+                        {/* 2b. Thinking Effort Ghost Pill */}
+                        {thinkingMenuOptions.length > 0 ? (
+                          <PopoverMenu
+                            title={t("thinkingLabel")}
+                            open={thinkingMenuOpen}
+                            onOpenChange={setThinkingMenuOpen}
+                            placement="top"
+                            theme={theme}
+                            compact={compact}
+                            uiFontSize={appearance.uiBaseFontSize}
+                            options={thinkingMenuOptions}
+                            containerStyle={{ flexShrink: 0 }}
+                            trigger={
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={`${t("thinkingLabel")}: ${shortThinking}`}
+                                onPress={() => setThinkingMenuOpen((v) => !v)}
+                                style={({
+                                  pressed,
+                                  hovered,
+                                }: {
+                                  pressed: boolean;
+                                  hovered?: boolean;
+                                }) => [
+                                  showThinkingLabel
+                                    ? {
+                                        height: discSize,
+                                        paddingHorizontal: 8,
+                                        borderRadius: 999,
+                                        flexDirection: "row",
+                                        alignItems: "center",
+                                        gap: 4,
+                                        backgroundColor:
+                                          thinkingMenuOpen || pressed || hovered
+                                            ? colors.surface2
+                                            : "transparent",
+                                      }
+                                    : {
+                                        width: discSize,
+                                        height: discSize,
+                                        borderRadius: 999,
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                        backgroundColor:
+                                          thinkingMenuOpen || pressed || hovered
+                                            ? colors.surface2
+                                            : "transparent",
+                                      },
+                                  pointerCursorStyle,
+                                ]}
+                              >
+                                <Icon
+                                  name="Brain"
+                                  size={glyphSize}
+                                  color={
+                                    thinkingMenuOpen ? colors.foreground : colors.foregroundMuted
+                                  }
+                                />
+                                {showThinkingLabel ? (
+                                  <Text
+                                    numberOfLines={1}
+                                    style={{
+                                      fontSize: labelFontSize,
+                                      color: thinkingMenuOpen
+                                        ? colors.foreground
+                                        : colors.foregroundMuted,
+                                    }}
+                                  >
+                                    {shortThinking}
+                                  </Text>
+                                ) : null}
+                                {showCarets && showThinkingLabel ? (
+                                  <Icon
+                                    name="ChevronDown"
+                                    size={caretSize}
+                                    color={colors.foregroundMuted}
+                                  />
+                                ) : null}
+                              </Pressable>
+                            }
+                          />
+                        ) : null}
+
+                        {/* 2c. Mode Ghost Pill */}
+                        {modeMenuOptions.length > 0 ? (
+                          <PopoverMenu
+                            title={t("modeLabel")}
+                            open={modeMenuOpen}
+                            onOpenChange={setModeMenuOpen}
+                            placement="top"
+                            theme={theme}
+                            compact={compact}
+                            uiFontSize={appearance.uiBaseFontSize}
+                            options={modeMenuOptions}
+                            containerStyle={{ flexShrink: 0 }}
+                            trigger={
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={`${t("modeLabel")}: ${shortMode}`}
+                                onPress={() => setModeMenuOpen((v) => !v)}
+                                style={({
+                                  pressed,
+                                  hovered,
+                                }: {
+                                  pressed: boolean;
+                                  hovered?: boolean;
+                                }) => [
+                                  showModeLabel
+                                    ? {
+                                        height: discSize,
+                                        paddingHorizontal: 8,
+                                        borderRadius: 999,
+                                        flexDirection: "row",
+                                        alignItems: "center",
+                                        gap: 4,
+                                        backgroundColor:
+                                          modeMenuOpen || pressed || hovered
+                                            ? colors.surface2
+                                            : "transparent",
+                                      }
+                                    : {
+                                        width: discSize,
+                                        height: discSize,
+                                        borderRadius: 999,
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                        backgroundColor:
+                                          modeMenuOpen || pressed || hovered
+                                            ? colors.surface2
+                                            : "transparent",
+                                      },
+                                  pointerCursorStyle,
+                                ]}
+                              >
+                                <Icon
+                                  name={modeIcon}
+                                  size={glyphSize}
+                                  color={modeMenuOpen ? colors.foreground : colors.foregroundMuted}
+                                />
+                                {showModeLabel ? (
+                                  <Text
+                                    numberOfLines={1}
+                                    style={{
+                                      fontSize: labelFontSize,
+                                      color: modeMenuOpen
+                                        ? colors.foreground
+                                        : colors.foregroundMuted,
+                                    }}
+                                  >
+                                    {shortMode}
+                                  </Text>
+                                ) : null}
+                                {showCarets && showModeLabel ? (
+                                  <Icon
+                                    name="ChevronDown"
+                                    size={caretSize}
+                                    color={colors.foregroundMuted}
+                                  />
+                                ) : null}
+                              </Pressable>
+                            }
+                          />
+                        ) : null}
+
+                        {/* 2d. Secondary Features (`aggregateFeatures` collapses into `SlidersHorizontal` when condensed/tight) */}
+                        {presentation.aggregateFeatures ? (
+                          hasSecondaryFeatures ? (
+                            <AggregatedFeaturesControl
+                              open={featuresMenuOpen}
+                              onOpenChange={setFeaturesMenuOpen}
+                              theme={theme}
+                              compact={compact}
+                              isTouch={isTouch}
+                              panelWidth={panelWidth}
+                              discSize={discSize}
+                              glyphSize={glyphSize}
+                              uiFontSize={appearance.uiBaseFontSize}
+                              t={t}
+                              optionControls={optionControls}
+                              effectiveOptions={effectiveOptions}
+                              onSetOption={onSetOption}
+                              hasMainAgent={hasMainAgent}
+                              shouldAttachMainContext={shouldAttachMainContext}
+                              onToggleMainContext={onToggleMainContext}
+                            />
+                          ) : null
+                        ) : (
+                          <>
+                            {optionControls.map((ctrl) => {
+                              if (ctrl.type === "toggle") {
+                                const rawVal = effectiveOptions[ctrl.key];
+                                const checked =
+                                  typeof rawVal === "boolean" ? rawVal : Boolean(ctrl.defaultValue);
+                                const iconName = normalizeLucideIconName(
+                                  ctrl.icon,
+                                  ctrl.key === "fast_mode" ? "Zap" : "SlidersHorizontal",
+                                );
+                                return (
+                                  <Pressable
+                                    key={ctrl.key}
+                                    accessibilityRole="checkbox"
+                                    accessibilityLabel={ctrl.label}
+                                    accessibilityState={{ checked }}
+                                    onPress={() => onSetOption(ctrl.key, !checked)}
+                                    style={({
+                                      pressed,
+                                      hovered,
+                                    }: {
+                                      pressed: boolean;
+                                      hovered?: boolean;
+                                    }) => [
+                                      {
+                                        width: discSize,
+                                        height: discSize,
+                                        flexShrink: 0,
+                                        borderRadius: 999,
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                        backgroundColor: checked
+                                          ? palette.warningSoftBg
+                                          : pressed || hovered
+                                            ? colors.surface2
+                                            : "transparent",
+                                      },
+                                      pointerCursorStyle,
+                                    ]}
+                                  >
+                                    <Icon
+                                      name={iconName}
+                                      size={glyphSize}
+                                      color={checked ? colors.statusWarning : colors.foregroundMuted}
+                                    />
+                                  </Pressable>
+                                );
+                              }
+
+                              const rawVal = effectiveOptions[ctrl.key];
+                              const activeVal =
+                                typeof rawVal === "string"
+                                  ? rawVal
+                                  : (ctrl.defaultValue ?? ctrl.choices[0]?.value ?? "");
+                              const activeChoice = ctrl.choices.find((c) => c.value === activeVal);
+                              const isOpen = openSelectOptionKey === ctrl.key;
+                              const showSelectLabel = ctrl.desktopTrigger !== "icon";
+                              const selectOptions: MenuOption[] = ctrl.choices.map((ch) => ({
+                                id: ch.value,
+                                label: ch.label,
+                                subtitle: ch.description,
+                                selected: ch.value === activeVal,
+                                onSelect: () => onSetOption(ctrl.key, ch.value),
+                              }));
+
+                              return (
+                                <PopoverMenu
+                                  key={ctrl.key}
+                                  title={ctrl.label}
+                                  open={isOpen}
+                                  onOpenChange={(next) =>
+                                    setOpenSelectOptionKey(next ? ctrl.key : null)
+                                  }
+                                  placement="top"
+                                  theme={theme}
+                                  compact={compact}
+                                  uiFontSize={appearance.uiBaseFontSize}
+                                  options={selectOptions}
+                                  containerStyle={{ flexShrink: 0 }}
+                                  trigger={
+                                    <Pressable
+                                      accessibilityRole="button"
+                                      accessibilityLabel={`${ctrl.label}: ${activeChoice?.label ?? activeVal}`}
+                                      onPress={() =>
+                                        setOpenSelectOptionKey((prev) =>
+                                          prev === ctrl.key ? null : ctrl.key,
+                                        )
+                                      }
+                                      style={({
+                                        pressed,
+                                        hovered,
+                                      }: {
+                                        pressed: boolean;
+                                        hovered?: boolean;
+                                      }) => [
+                                        {
+                                          height: discSize,
+                                          paddingHorizontal: showSelectLabel ? 8 : 6,
+                                          borderRadius: 999,
+                                          flexDirection: "row",
+                                          alignItems: "center",
+                                          gap: 4,
+                                          backgroundColor:
+                                            isOpen || pressed || hovered
+                                              ? colors.surface2
+                                              : "transparent",
+                                        },
+                                        pointerCursorStyle,
+                                      ]}
+                                    >
+                                      <Icon
+                                        name={normalizeLucideIconName(
+                                          ctrl.icon,
+                                          "SlidersHorizontal",
+                                        )}
+                                        size={glyphSize}
+                                        color={isOpen ? colors.foreground : colors.foregroundMuted}
+                                      />
+                                      {showSelectLabel ? (
+                                        <Text
+                                          numberOfLines={1}
+                                          style={{
+                                            fontSize: labelFontSize,
+                                            color: isOpen
+                                              ? colors.foreground
+                                              : colors.foregroundMuted,
+                                          }}
+                                        >
+                                          {activeChoice?.label ?? ctrl.label}
+                                        </Text>
+                                      ) : null}
+                                      {showCarets && showSelectLabel ? (
+                                        <Icon
+                                          name="ChevronDown"
+                                          size={caretSize}
+                                          color={colors.foregroundMuted}
+                                        />
+                                      ) : null}
+                                    </Pressable>
+                                  }
+                                />
+                              );
+                            })}
+
+                            {hasMainAgent ? (
+                              <Pressable
+                                accessibilityRole="checkbox"
+                                accessibilityLabel={
+                                  shouldAttachMainContext
+                                    ? t("mainContextAttached")
+                                    : t("mainContextOff")
+                                }
+                                accessibilityState={{ checked: shouldAttachMainContext }}
+                                onPress={onToggleMainContext}
+                                style={({
+                                  pressed,
+                                  hovered,
+                                }: {
+                                  pressed: boolean;
+                                  hovered?: boolean;
+                                }) => [
+                                  {
+                                    width: discSize,
+                                    height: discSize,
+                                    flexShrink: 0,
+                                    borderRadius: 999,
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                    backgroundColor: shouldAttachMainContext
+                                      ? palette.accentSoftBg
+                                      : pressed || hovered
+                                        ? colors.surface2
+                                        : "transparent",
+                                  },
+                                  pointerCursorStyle,
+                                ]}
+                              >
+                                <Icon
+                                  name="Link2"
+                                  size={glyphSize}
+                                  color={
+                                    shouldAttachMainContext ? colors.accent : colors.foregroundMuted
+                                  }
+                                />
+                              </Pressable>
+                            ) : null}
+                          </>
+                        )}
+                      </>
                     )}
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        flexShrink: 1,
-                        fontSize: labelFontSize,
-                        color: modelMenuOpen ? colors.foreground : colors.foregroundMuted,
-                      }}
-                    >
-                      {shortModel}
-                    </Text>
-                    <Icon name="ChevronDown" size={caretSize} color={colors.foregroundMuted} />
-                  </Pressable>
-                }
-              />
-            ) : null}
-
-            {/* 3. Thinking Effort Ghost Pill */}
-            {thinkingMenuOptions.length > 0 ? (
-              <PopoverMenu
-                title={t("thinkingLabel")}
-                open={thinkingMenuOpen}
-                onOpenChange={setThinkingMenuOpen}
-                placement="top"
-                theme={theme}
-                compact={compact}
-                uiFontSize={appearance.uiBaseFontSize}
-                options={thinkingMenuOptions}
-                trigger={
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`${t("thinkingLabel")}: ${shortThinking}`}
-                    onPress={() => setThinkingMenuOpen((v) => !v)}
-                    style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                      {
-                        height: discSize,
-                        paddingHorizontal: showThinkingLabel ? 8 : 6,
-                        borderRadius: 999,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 4,
-                        backgroundColor:
-                          thinkingMenuOpen || pressed || hovered
-                            ? colors.surface2
-                            : "transparent",
-                      },
-                      pointerCursorStyle,
-                    ]}
-                  >
-                    <Icon
-                      name="Brain"
-                      size={glyphSize}
-                      color={thinkingMenuOpen ? colors.foreground : colors.foregroundMuted}
-                    />
-                    {showThinkingLabel ? (
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          fontSize: labelFontSize,
-                          color: thinkingMenuOpen ? colors.foreground : colors.foregroundMuted,
-                        }}
-                      >
-                        {shortThinking}
-                      </Text>
-                    ) : null}
-                    <Icon name="ChevronDown" size={caretSize} color={colors.foregroundMuted} />
-                  </Pressable>
-                }
-              />
-            ) : null}
-
-            {/* 4. Mode Ghost Pill */}
-            {modeMenuOptions.length > 0 ? (
-              <PopoverMenu
-                title={t("modeLabel")}
-                open={modeMenuOpen}
-                onOpenChange={setModeMenuOpen}
-                placement="top"
-                theme={theme}
-                compact={compact}
-                uiFontSize={appearance.uiBaseFontSize}
-                options={modeMenuOptions}
-                trigger={
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`${t("modeLabel")}: ${shortMode}`}
-                    onPress={() => setModeMenuOpen((v) => !v)}
-                    style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                      {
-                        height: discSize,
-                        paddingHorizontal: showModeLabel ? 8 : 6,
-                        borderRadius: 999,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 4,
-                        backgroundColor:
-                          modeMenuOpen || pressed || hovered ? colors.surface2 : "transparent",
-                      },
-                      pointerCursorStyle,
-                    ]}
-                  >
-                    <Icon
-                      name={modeIcon}
-                      size={glyphSize}
-                      color={modeMenuOpen ? colors.foreground : colors.foregroundMuted}
-                    />
-                    {showModeLabel ? (
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          fontSize: labelFontSize,
-                          color: modeMenuOpen ? colors.foreground : colors.foregroundMuted,
-                        }}
-                      >
-                        {shortMode}
-                      </Text>
-                    ) : null}
-                    <Icon name="ChevronDown" size={caretSize} color={colors.foregroundMuted} />
-                  </Pressable>
-                }
-              />
-            ) : null}
-
-            {/* 5. Provider Option Controls (e.g. Claude Fast Mode `⚡`, Codex controls, etc.) */}
-            {optionControls.map((ctrl) => {
-              if (ctrl.type === "toggle") {
-                const rawVal = effectiveOptions[ctrl.key];
-                const checked =
-                  typeof rawVal === "boolean" ? rawVal : Boolean(ctrl.defaultValue);
-                const iconName = normalizeLucideIconName(
-                  ctrl.icon,
-                  ctrl.key === "fast_mode" ? "Zap" : "SlidersHorizontal",
-                );
-                return (
-                  <Pressable
-                    key={ctrl.key}
-                    accessibilityRole="checkbox"
-                    accessibilityLabel={ctrl.label}
-                    accessibilityState={{ checked }}
-                    onPress={() => onSetOption(ctrl.key, !checked)}
-                    style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                      {
-                        width: discSize,
-                        height: discSize,
-                        borderRadius: 999,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        backgroundColor: checked
-                          ? palette.warningSoftBg
-                          : pressed || hovered
-                            ? colors.surface2
-                            : "transparent",
-                      },
-                      pointerCursorStyle,
-                    ]}
-                  >
-                    <Icon
-                      name={iconName}
-                      size={glyphSize}
-                      color={checked ? colors.statusWarning : colors.foregroundMuted}
-                    />
-                  </Pressable>
-                );
-              }
-
-              const rawVal = effectiveOptions[ctrl.key];
-              const activeVal =
-                typeof rawVal === "string"
-                  ? rawVal
-                  : (ctrl.defaultValue ?? ctrl.choices[0]?.value ?? "");
-              const activeChoice = ctrl.choices.find((c) => c.value === activeVal);
-              const isOpen = openSelectOptionKey === ctrl.key;
-              const showSelectLabel =
-                ctrl.desktopTrigger !== "icon" && density === "full";
-              const selectOptions: MenuOption[] = ctrl.choices.map((ch) => ({
-                id: ch.value,
-                label: ch.label,
-                subtitle: ch.description,
-                selected: ch.value === activeVal,
-                onSelect: () => onSetOption(ctrl.key, ch.value),
-              }));
-
-              return (
-                <PopoverMenu
-                  key={ctrl.key}
-                  title={ctrl.label}
-                  open={isOpen}
-                  onOpenChange={(next) => setOpenSelectOptionKey(next ? ctrl.key : null)}
-                  placement="top"
-                  theme={theme}
-                  compact={compact}
-                  uiFontSize={appearance.uiBaseFontSize}
-                  options={selectOptions}
-                  trigger={
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`${ctrl.label}: ${activeChoice?.label ?? activeVal}`}
-                      onPress={() =>
-                        setOpenSelectOptionKey((prev) => (prev === ctrl.key ? null : ctrl.key))
-                      }
-                      style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                        {
-                          height: discSize,
-                          paddingHorizontal: showSelectLabel ? 8 : 6,
-                          borderRadius: 999,
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 4,
-                          backgroundColor:
-                            isOpen || pressed || hovered ? colors.surface2 : "transparent",
-                        },
-                        pointerCursorStyle,
-                      ]}
-                    >
-                      <Icon
-                        name={normalizeLucideIconName(ctrl.icon, "SlidersHorizontal")}
-                        size={glyphSize}
-                        color={isOpen ? colors.foreground : colors.foregroundMuted}
-                      />
-                      {showSelectLabel ? (
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            fontSize: labelFontSize,
-                            color: isOpen ? colors.foreground : colors.foregroundMuted,
-                          }}
-                        >
-                          {activeChoice?.label ?? ctrl.label}
-                        </Text>
-                      ) : null}
-                      <Icon name="ChevronDown" size={caretSize} color={colors.foregroundMuted} />
-                    </Pressable>
-                  }
-                />
-              );
-            })}
-
-            {/* 5b. Compact Main Session Context Toggle Icon */}
-            {hasMainAgent ? (
-              <Pressable
-                accessibilityRole="checkbox"
-                accessibilityLabel={
-                  shouldAttachMainContext ? t("mainContextAttached") : t("mainContextOff")
-                }
-                accessibilityState={{ checked: shouldAttachMainContext }}
-                onPress={onToggleMainContext}
-                style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                  {
-                    width: discSize,
-                    height: discSize,
-                    borderRadius: 999,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: shouldAttachMainContext
-                      ? palette.accentSoftBg
-                      : pressed || hovered
-                        ? colors.surface2
-                        : "transparent",
-                  },
-                  pointerCursorStyle,
-                ]}
-              >
-                <Icon
-                  name="Link2"
-                  size={glyphSize}
-                  color={shouldAttachMainContext ? colors.accent : colors.foregroundMuted}
-                />
-              </Pressable>
-            ) : null}
-          </View>
+                  </View>
+                ) : null}
+              </View>
 
           {/* Right Controls: Context Window Meter Popover + Always-Visible Send / Stop Disc */}
           <View

@@ -311,14 +311,262 @@ export function resolveEffectiveProviderMode(input: {
   }
 }
 
-export type ComposerToolbarDensity = "full" | "condensed" | "iconOnly";
+export const COMPOSER_TOOLBAR_DENSITIES = [
+  "full",
+  "condensed",
+  "tight",
+  "compact",
+  "iconOnly",
+] as const;
+
+export type ComposerToolbarDensity = (typeof COMPOSER_TOOLBAR_DENSITIES)[number];
+
+export interface ComposerToolbarPresentation {
+  showCarets: boolean;
+  showModelLabel: boolean;
+  showThinkingLabel: boolean;
+  showModeLabel: boolean;
+  aggregateFeatures: boolean;
+  foldControls: boolean;
+}
+
+export interface ComposerToolbarGeometry {
+  controlSize: number;
+  glyphSize: number;
+  controlGap: number;
+  iconLabelGap: number;
+  labelPadding: number;
+  caretSize: number;
+}
+
+export type ComposerFeatureDescriptor =
+  | { type: "toggle" }
+  | { type: "select"; label: string | null };
+
+export interface ComposerToolbarControlsDescriptor {
+  hasModel: boolean;
+  hasThinking: boolean;
+  hasMode: boolean;
+  features: readonly ComposerFeatureDescriptor[];
+  extraItemsWidth?: number;
+  fontScale?: number;
+}
+
+export type ModelTriggerLabelMode = "model" | "modelAndThinking";
+
+const COMPOSER_TOOLBAR_PRESENTATIONS: Readonly<
+  Record<ComposerToolbarDensity, ComposerToolbarPresentation>
+> = {
+  full: {
+    showCarets: true,
+    showModelLabel: true,
+    showThinkingLabel: true,
+    showModeLabel: true,
+    aggregateFeatures: false,
+    foldControls: false,
+  },
+  condensed: {
+    showCarets: false,
+    showModelLabel: true,
+    showThinkingLabel: false,
+    showModeLabel: true,
+    aggregateFeatures: true,
+    foldControls: false,
+  },
+  tight: {
+    showCarets: false,
+    showModelLabel: true,
+    showThinkingLabel: false,
+    showModeLabel: false,
+    aggregateFeatures: true,
+    foldControls: false,
+  },
+  compact: {
+    showCarets: false,
+    showModelLabel: true,
+    showThinkingLabel: true,
+    showModeLabel: false,
+    aggregateFeatures: true,
+    foldControls: true,
+  },
+  iconOnly: {
+    showCarets: false,
+    showModelLabel: false,
+    showThinkingLabel: false,
+    showModeLabel: false,
+    aggregateFeatures: true,
+    foldControls: true,
+  },
+};
+
+const DENSITY_HYSTERESIS_PX = 12;
+const COMPACT_MODEL_TEXT_MIN_PX = 56;
+
+export function composerToolbarGeometry(isTouch: boolean): ComposerToolbarGeometry {
+  return {
+    controlSize: isTouch ? 36 : 28,
+    glyphSize: isTouch ? 20 : 16,
+    controlGap: isTouch ? 0 : 4,
+    iconLabelGap: 4,
+    labelPadding: 8,
+    caretSize: 14,
+  };
+}
+
+export function resolveComposerControlPresentation(
+  density: ComposerToolbarDensity,
+): ComposerToolbarPresentation {
+  return COMPOSER_TOOLBAR_PRESENTATIONS[density];
+}
+
+function normalizeFontScale(fontScale: number | undefined): number {
+  return typeof fontScale === "number" && Number.isFinite(fontScale)
+    ? Math.max(1, fontScale)
+    : 1;
+}
+
+function sumControlWidths(widths: readonly number[], controlGap: number): number {
+  if (widths.length === 0) return 0;
+  return widths.reduce((acc, w) => acc + w, 0) + (widths.length - 1) * controlGap;
+}
+
+function baseLabelControlWidth(geometry: ComposerToolbarGeometry): number {
+  return 2 * geometry.labelPadding + geometry.glyphSize + geometry.iconLabelGap;
+}
+
+function estimateFeatureControlWidth(
+  feature: ComposerFeatureDescriptor,
+  fontScale: number,
+  geometry: ComposerToolbarGeometry,
+): number {
+  if (feature.type === "toggle" || feature.label === null) {
+    return geometry.controlSize;
+  }
+  const textWidth = 7 * Array.from(feature.label).length * fontScale;
+  return geometry.controlSize + geometry.iconLabelGap + 2 * geometry.labelPadding + textWidth;
+}
+
+export function requiredToolbarWidthForDensity(
+  density: ComposerToolbarDensity,
+  controls: ComposerToolbarControlsDescriptor,
+  geometry: ComposerToolbarGeometry,
+): number {
+  const scale = normalizeFontScale(controls.fontScale);
+  const baseLabel = baseLabelControlWidth(geometry);
+  const extraWidth = controls.extraItemsWidth ?? 0;
+  const hasSecondaryFeatures = controls.features.length > 0 || extraWidth > 0;
+
+  switch (density) {
+    case "full": {
+      const items: number[] = [];
+      if (controls.hasModel) {
+        items.push(baseLabel + geometry.caretSize + 70 * scale);
+      }
+      if (controls.hasThinking) {
+        items.push(baseLabel + geometry.iconLabelGap + geometry.caretSize + 48 * scale);
+      }
+      if (controls.hasMode) {
+        items.push(baseLabel + geometry.iconLabelGap + geometry.caretSize + 96 * scale);
+      }
+      for (const feat of controls.features) {
+        items.push(estimateFeatureControlWidth(feat, scale, geometry));
+      }
+      if (extraWidth > 0) {
+        items.push(extraWidth);
+      }
+      return sumControlWidths(items, geometry.controlGap);
+    }
+    case "condensed": {
+      const items: number[] = [];
+      if (controls.hasModel) items.push(baseLabel + 60 * scale);
+      if (controls.hasThinking) items.push(geometry.controlSize);
+      if (controls.hasMode) items.push(baseLabel + 96 * scale);
+      if (hasSecondaryFeatures) items.push(geometry.controlSize);
+      return sumControlWidths(items, geometry.controlGap);
+    }
+    case "tight": {
+      const items: number[] = [];
+      if (controls.hasModel) items.push(baseLabel + COMPACT_MODEL_TEXT_MIN_PX * scale);
+      if (controls.hasThinking) items.push(geometry.controlSize);
+      if (controls.hasMode) items.push(geometry.controlSize);
+      if (hasSecondaryFeatures) items.push(geometry.controlSize);
+      return sumControlWidths(items, geometry.controlGap);
+    }
+    case "compact": {
+      const hasAny =
+        controls.hasModel ||
+        controls.hasThinking ||
+        controls.hasMode ||
+        hasSecondaryFeatures;
+      return hasAny ? baseLabel + COMPACT_MODEL_TEXT_MIN_PX * scale : 0;
+    }
+    case "iconOnly":
+      return 0;
+  }
+}
+
+/**
+ * Matches Paseo's `resolveComposerControlDensity` (`MOD 4153`):
+ * - On compact/touch layouts, `minimumDensity` starts at `"compact"` (`foldControls: true`),
+ *   folding Model + Thinking + Mode + Features into a single `[ProviderIcon Model Thinking]` pill.
+ * - On desktop layouts, dynamically steps across `"full" -> "condensed" -> "tight" -> "compact" -> "iconOnly"`
+ *   based on the measured `availableWidth` of the agent controls slot with `±12px` hysteresis.
+ */
+export function resolveComposerControlDensity(input: {
+  availableWidth: number;
+  currentDensity: ComposerToolbarDensity;
+  controls: ComposerToolbarControlsDescriptor;
+  geometry: ComposerToolbarGeometry;
+  minimumDensity?: ComposerToolbarDensity;
+}): ComposerToolbarDensity {
+  const currentIdx = COMPOSER_TOOLBAR_DENSITIES.indexOf(input.currentDensity);
+  const startIdx = COMPOSER_TOOLBAR_DENSITIES.indexOf(input.minimumDensity ?? "full");
+
+  for (let i = startIdx; i < COMPOSER_TOOLBAR_DENSITIES.length; i += 1) {
+    const candidate = COMPOSER_TOOLBAR_DENSITIES[i];
+    const reqWidth = requiredToolbarWidthForDensity(candidate, input.controls, input.geometry);
+    let threshold = reqWidth;
+    if (i < currentIdx) threshold = reqWidth + DENSITY_HYSTERESIS_PX;
+    else if (i === currentIdx) threshold = reqWidth - DENSITY_HYSTERESIS_PX;
+    if (input.availableWidth >= threshold) {
+      return candidate;
+    }
+  }
+
+  return "iconOnly";
+}
+
+/**
+ * Matches Paseo's `resolveModelTriggerLabels` (`MOD 4153` + `MOD 5143`):
+ * Shows `[ModelLabel ThinkingLabel]` (e.g. `Fable 5.2 High`) when both fit inside the
+ * compact trigger's available width, and gracefully drops `ThinkingLabel` when narrower.
+ */
+export function resolveModelTriggerLabels(input: {
+  hasThinking: boolean;
+  availableWidth?: number;
+  fullWidth?: number;
+  estimatedFullWidth?: number;
+}): ModelTriggerLabelMode {
+  if (!input.hasThinking) return "model";
+  const { availableWidth, fullWidth, estimatedFullWidth } = input;
+  if (availableWidth !== undefined && fullWidth !== undefined) {
+    return fullWidth <= availableWidth + 0.5 ? "modelAndThinking" : "model";
+  }
+  if (availableWidth !== undefined && estimatedFullWidth !== undefined) {
+    return estimatedFullWidth <= availableWidth ? "modelAndThinking" : "model";
+  }
+  return "modelAndThinking";
+}
 
 export function resolveToolbarDensity(
   panelWidth: number,
   isTouchCompact: boolean,
 ): ComposerToolbarDensity {
-  if (panelWidth > 0 && panelWidth < 340) return "iconOnly";
-  if (isTouchCompact || (panelWidth > 0 && panelWidth < 430)) return "condensed";
+  if (panelWidth > 0 && panelWidth < 220) return "iconOnly";
+  if (isTouchCompact) return "compact";
+  if (panelWidth > 0 && panelWidth < 310) return "compact";
+  if (panelWidth > 0 && panelWidth < 430) return "tight";
+  if (panelWidth > 0 && panelWidth < 540) return "condensed";
   return "full";
 }
 

@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useEffect, useId, type ReactNode } from "react";
-import { Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
+import { Platform, Pressable, type StyleProp, Text, useWindowDimensions, View, type ViewStyle } from "react-native";
 import { pointerCursorStyle, popoverScopeProps, watchPopoverDismiss } from "./web";
 
 export interface MenuOptionTrailingAction {
@@ -41,6 +41,7 @@ export function PopoverMenu({
   headerAction,
   options,
   emptyLabel,
+  containerStyle,
 }: {
   title?: string;
   sheetTitle?: string;
@@ -57,6 +58,7 @@ export function PopoverMenu({
   headerAction?: ReactNode;
   options: readonly MenuOption[];
   emptyLabel?: string;
+  containerStyle?: StyleProp<ViewStyle>;
 }) {
   const scopeId = useId();
   const { width: windowWidth } = useWindowDimensions();
@@ -229,7 +231,10 @@ export function PopoverMenu({
   );
 
   return (
-    <View {...popoverScopeProps(scopeId)} style={{ position: "relative", zIndex: open ? 40 : 1 }}>
+    <View
+      {...popoverScopeProps(scopeId)}
+      style={[{ position: "relative", zIndex: open ? 40 : 1 }, containerStyle]}
+    >
       {trigger}
       {open && !useSheet ? (
         <View
