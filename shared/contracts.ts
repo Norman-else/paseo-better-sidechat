@@ -293,6 +293,7 @@ export const starterSuggestionsRpc = defineRpc({
   input: z.object({
     agentId: z.string().min(1),
     workspaceId: z.string().optional(),
+    projectId: z.string().optional(),
     locale: z.string().default("en"),
     mode: z.enum(["instant", "ai"]).default("instant"),
     forceRefresh: z.boolean().default(false),

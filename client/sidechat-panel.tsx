@@ -1658,6 +1658,7 @@ function SidechatSurface({
       callStarterSuggestions({
         agentId: mainAgentId!,
         workspaceId,
+        projectId: workspace?.projectId,
         locale,
         mode: requestedStarterMode,
         forceRefresh: false,
@@ -1680,6 +1681,7 @@ function SidechatSurface({
       const refreshed = await callStarterSuggestions({
         agentId: mainAgentId,
         workspaceId,
+        projectId: workspace?.projectId,
         locale,
         mode: requestedStarterMode,
         forceRefresh: true,
@@ -1699,6 +1701,7 @@ function SidechatSurface({
     refreshingStarters,
     callStarterSuggestions,
     workspaceId,
+    workspace?.projectId,
     locale,
     requestedStarterMode,
     starterCacheKey,

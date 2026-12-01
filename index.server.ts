@@ -1,5 +1,5 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { execCommand, type PluginServerContext } from "@getpaseo/plugin/server";
 import type { ProviderSnapshotEntry } from "@getpaseo/protocol/agent-types";
@@ -53,6 +53,10 @@ import {
   type StarterPromptItem,
 } from "./shared/starters";
 import { SidechatAttachmentService } from "./server/attachments";
+import {
+  runInIsolatedStarterWorkspace,
+  STARTER_WORKSPACE_TITLE,
+} from "./server/starter-workspace";
 import { SidechatThreadStore } from "./server/thread-store";
 
 async function loadProviderEntries(
@@ -888,7 +892,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(
     starterSuggestionsRpc,
     async (
-      { agentId, workspaceId, locale, mode, forceRefresh },
+      { agentId, workspaceId, projectId, locale, mode, forceRefresh },
       { paseo },
     ): Promise<{
       starters: StarterPromptItem[];
@@ -1012,97 +1016,85 @@ export default function contribute(server: PluginServerContext) {
             languageTag,
           });
 
-          let isolatedCwd: string | null = null;
-          let tempHandle: Awaited<ReturnType<ServerPaseoApi["agents"]["create"]>> | null = null;
-          let tempWorkspaceId: string | null = null;
-          let completedCleanly = false;
-
           try {
-            isolatedCwd = mkdtempSync(join(tmpdir(), "paseo-sidechat-starters-"));
-            tempHandle = await paseo.agents.create({
-              cwd: isolatedCwd,
-              background: true,
-              autoArchive: true,
-              title: "Sidechat Follow-up Suggestions",
-              labels: {
-                "paseo-better-sidechat.ephemeral": "starters",
-              },
-              config: {
-                provider: picked.providerModel,
-                ...(safety.modeId ? { modeId: safety.modeId } : {}),
-                ...(picked.thinkingOptionId ? { thinkingOptionId: picked.thinkingOptionId } : {}),
-                mcpServers: {},
-                ...(safety.options ? { options: safety.options } : {}),
-                systemPrompt: STARTER_GENERATOR_SYSTEM_PROMPT,
-              },
-              prompt,
-            });
+            return await runInIsolatedStarterWorkspace({
+              paseo,
+              preferredProjectId: projectId,
+              mainWorkspaceId,
+              workspaceId,
+              effectiveCwd,
+              run: async ({ tempWorkspace }) => {
+                let tempHandle: Awaited<ReturnType<typeof tempWorkspace.agents.create>> | null =
+                  null;
+                let completedCleanly = false;
 
-            tempWorkspaceId = tempHandle.current()?.workspaceId ?? tempHandle.workspaceId ?? null;
-            const finished = await tempHandle.waitForFinish(30_000);
-            completedCleanly =
-              finished.status === "idle" || Boolean(finished.final?.archivedAt);
-            let rawText = finished.lastMessage?.trim() ?? "";
+                try {
+                  tempHandle = await tempWorkspace.agents.create({
+                    background: true,
+                    autoArchive: true,
+                    title: STARTER_WORKSPACE_TITLE,
+                    labels: {
+                      "paseo-better-sidechat.ephemeral": "starters",
+                    },
+                    config: {
+                      provider: picked.providerModel,
+                      ...(safety.modeId ? { modeId: safety.modeId } : {}),
+                      ...(picked.thinkingOptionId
+                        ? { thinkingOptionId: picked.thinkingOptionId }
+                        : {}),
+                      mcpServers: {},
+                      ...(safety.options ? { options: safety.options } : {}),
+                      systemPrompt: STARTER_GENERATOR_SYSTEM_PROMPT,
+                    },
+                    prompt,
+                  });
 
-            if (!rawText) {
-              const tail = await tempHandle.timeline
-                .refetch({ direction: "tail", limit: 10 })
-                .catch(() => null);
-              if (tail && !tail.error) {
-                for (let i = tail.entries.length - 1; i >= 0; i--) {
-                  const item = tail.entries[i]?.item;
-                  if (item?.type === "assistant_message" && item.text.trim()) {
-                    rawText = item.text.trim();
-                    break;
+                  const finished = await tempHandle.waitForFinish(30_000);
+                  completedCleanly =
+                    finished.status === "idle" || Boolean(finished.final?.archivedAt);
+                  let rawText = finished.lastMessage?.trim() ?? "";
+
+                  if (!rawText) {
+                    const tail = await tempHandle.timeline
+                      .refetch({ direction: "tail", limit: 10 })
+                      .catch(() => null);
+                    if (tail && !tail.error) {
+                      for (let i = tail.entries.length - 1; i >= 0; i--) {
+                        const item = tail.entries[i]?.item;
+                        if (item?.type === "assistant_message" && item.text.trim()) {
+                          rawText = item.text.trim();
+                          break;
+                        }
+                      }
+                    }
+                  }
+
+                  const parsed = rawText ? parseAiStarterResponse(rawText) : null;
+                  if (!parsed || parsed.length === 0) return null;
+
+                  // Pad to 4 items using non-duplicate contextual items if the model returned 2–3.
+                  const merged = [...parsed];
+                  for (const item of contextual) {
+                    if (merged.length >= 4) break;
+                    if (!merged.some((m) => m.title === item.title)) {
+                      merged.push(item);
+                    }
+                  }
+                  return {
+                    starters: merged.slice(0, 4),
+                    modelId: picked.providerModel,
+                  };
+                } finally {
+                  // When `autoArchive: true` finishes normally (`status === "idle"`), Paseo already
+                  // archived the ephemeral agent; only call `archive()` explicitly on timeout/error.
+                  if (tempHandle && !completedCleanly && !tempHandle.current()?.archivedAt) {
+                    await tempHandle.archive().catch(() => {});
                   }
                 }
-              }
-            }
-
-            const parsed = rawText ? parseAiStarterResponse(rawText) : null;
-            if (!parsed || parsed.length === 0) return null;
-
-            // Pad to 4 items using non-duplicate contextual items if the model returned 2–3.
-            const merged = [...parsed];
-            for (const item of contextual) {
-              if (merged.length >= 4) break;
-              if (!merged.some((m) => m.title === item.title)) {
-                merged.push(item);
-              }
-            }
-            return {
-              starters: merged.slice(0, 4),
-              modelId: picked.providerModel,
-            };
+              },
+            });
           } catch {
             return null;
-          } finally {
-            if (tempHandle) {
-              const finalWsId =
-                tempHandle.current()?.workspaceId ?? tempHandle.workspaceId ?? tempWorkspaceId;
-              // When `autoArchive: true` finishes normally (`status === "idle"`), Paseo already
-              // archived the ephemeral agent; only call `archive()` explicitly on timeout/error.
-              if (!completedCleanly && !tempHandle.current()?.archivedAt) {
-                await tempHandle.archive().catch(() => {});
-              }
-              if (
-                finalWsId &&
-                finalWsId !== workspaceId &&
-                finalWsId !== mainWorkspaceId
-              ) {
-                await paseo.workspaces
-                  .ref(finalWsId)
-                  .archive()
-                  .catch(() => {});
-              }
-            }
-            if (isolatedCwd) {
-              try {
-                rmSync(isolatedCwd, { recursive: true, force: true });
-              } catch {
-                // Best-effort cleanup of the empty temporary directory.
-              }
-            }
           }
         };
 
