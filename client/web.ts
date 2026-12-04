@@ -7,6 +7,7 @@ import {
   type HostAppearanceSettings,
   type SendShortcutMode,
 } from "../shared/appearance";
+import { attachPasteImageListener } from "../shared/clipboard-images";
 
 // Strictly isolated browser/Electron bridge so `tsconfig.json` stays pure `ES2023` (no DOM lib).
 type DomElement = {
@@ -342,10 +343,16 @@ export function composerWebKeyProps(
   };
 }
 
+function estimateBase64Bytes(dataBase64: string): number {
+  const clean = dataBase64.replace(/=+$/, "");
+  return Math.floor((clean.length * 3) / 4);
+}
+
 function readBlobFileAsBase64(
   file: WebBlobFile,
   fallbackMime: string,
   fallbackName?: string,
+  preferredMimeType?: string,
 ): Promise<PickedWebFile> {
   return new Promise((resolve, reject) => {
     if (typeof FileReader === "undefined") {
@@ -358,10 +365,14 @@ function readBlobFileAsBase64(
       const raw = typeof reader.result === "string" ? reader.result : "";
       const comma = raw.indexOf(",");
       const dataBase64 = comma >= 0 ? raw.slice(comma + 1) : raw;
+      if (!dataBase64) {
+        reject(new Error(`Empty file content for ${file.name || fallbackName || "attachment"}`));
+        return;
+      }
       resolve({
-        fileName: file.name || fallbackName || "attachment",
-        mimeType: file.type || fallbackMime,
-        size: file.size ?? 0,
+        fileName: file.name?.trim() || fallbackName || "attachment",
+        mimeType: preferredMimeType || file.type || fallbackMime,
+        size: file.size && file.size > 0 ? file.size : estimateBase64Bytes(dataBase64),
         dataBase64,
       });
     };
@@ -434,48 +445,35 @@ export function pickWebFiles(options: {
   });
 }
 
-export function composerPasteImageProps(
-  onPasteImages: (files: PickedWebFile[]) => void,
-): Record<string, unknown> {
-  if (Platform.OS !== "web") return {};
-  return {
-    onPaste: (syntheticEvent: {
-      nativeEvent?: {
-        clipboardData?: {
-          items?: {
-            length: number;
-            [index: number]:
-              | { kind?: string; type?: string; getAsFile?: () => WebBlobFile | null }
-              | undefined;
-          };
-        };
-        preventDefault?: () => void;
-      };
-      preventDefault?: () => void;
-    }) => {
-      const items = syntheticEvent.nativeEvent?.clipboardData?.items;
-      if (!items) return;
-      const imageBlobs: WebBlobFile[] = [];
-      for (let i = 0; i < items.length; i += 1) {
-        const item = items[i];
-        if (item?.kind === "file" && item.type?.startsWith("image/")) {
-          const blob = item.getAsFile?.();
-          if (blob) imageBlobs.push(blob);
-        }
-      }
-      if (imageBlobs.length === 0) return;
-      syntheticEvent.nativeEvent?.preventDefault?.();
-      syntheticEvent.preventDefault?.();
-      void Promise.all(
-        imageBlobs.map((blob, idx) =>
-          readBlobFileAsBase64(blob, "image/png", `pasted-image-${idx + 1}.png`).catch(() => null),
-        ),
-      ).then((resolved) => {
-        const valid = resolved.filter((f): f is PickedWebFile => f !== null);
-        if (valid.length > 0) onPasteImages(valid);
-      });
-    },
-  };
+/**
+ * Attaches a native DOM `paste` listener to the composer TextInput node on Web/Electron.
+ * React Native Web's `TextInput` strips `onPaste` via `pickProps`, so binding directly to the
+ * underlying `<textarea>` ref (matching Paseo's own `MessageInput`) is required.
+ */
+export function useComposerPasteImages(input: {
+  target: unknown;
+  disabled?: boolean;
+  onPasteImages: (files: PickedWebFile[]) => void;
+  onError?: (error: unknown) => void;
+}): void {
+  const onPasteRef = useRef(input.onPasteImages);
+  const onErrorRef = useRef(input.onError);
+  const disabledRef = useRef(Boolean(input.disabled));
+  onPasteRef.current = input.onPasteImages;
+  onErrorRef.current = input.onError;
+  disabledRef.current = Boolean(input.disabled);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !input.target) return;
+    return attachPasteImageListener<WebBlobFile, PickedWebFile>({
+      target: input.target,
+      isDisabled: () => disabledRef.current,
+      readFile: ({ file, mimeType, fallbackName }) =>
+        readBlobFileAsBase64(file, mimeType, fallbackName, mimeType),
+      onPasteImages: (files) => onPasteRef.current(files),
+      onError: (error) => onErrorRef.current?.(error),
+    });
+  }, [input.target]);
 }
 
 export const PASEO_COMPOSER_WEB_MIN_HEIGHT = 46;

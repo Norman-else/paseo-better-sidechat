@@ -8,7 +8,7 @@ import type {
 } from "@getpaseo/protocol/agent-types";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, Text, View, type TextInput as NativeTextInput } from "react-native";
 import {
   type DerivedPalette,
   type HostAppearanceSettings,
@@ -78,13 +78,13 @@ import { type MenuOption, PopoverMenu } from "./popover-menu";
 import { Spinner } from "./spinner";
 import {
   codeScopeProps,
-  composerPasteImageProps,
   composerWebKeyProps,
   noOutlineInputStyle,
   pickWebFiles,
   type PickedWebFile,
   pointerCursorStyle,
   useComposerInputSizing,
+  useComposerPasteImages,
 } from "./web";
 
 function normalizeLucideIconName(raw: string | undefined | null, fallback: string): string {
@@ -236,7 +236,10 @@ export function SidechatComposerBar({
   const callWorkspaceFiles = useRpc(workspaceFilesRpc);
   const callSlashCommands = useRpc(slashCommandsRpc);
 
+  const [inputNode, setInputNode] = useState<NativeTextInput | null>(null);
   const [inputFocused, setInputFocused] = useState(false);
+  const latestAttachmentsRef = useRef(attachments);
+  latestAttachmentsRef.current = attachments;
   const [cursorIndex, setCursorIndex] = useState(() => draft.length);
   const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
   const [selectedAcIndex, setSelectedAcIndex] = useState(0);
@@ -436,11 +439,21 @@ export function SidechatComposerBar({
         });
       }
       if (valid.length > 0) {
-        onChangeAttachments([...attachments, ...valid]);
+        const next = [...latestAttachmentsRef.current, ...valid];
+        latestAttachmentsRef.current = next;
+        onChangeAttachments(next);
       }
     },
-    [attachments, onChangeAttachments, t, toast],
+    [onChangeAttachments, t, toast],
   );
+
+  useComposerPasteImages({
+    target: inputNode,
+    onPasteImages: handleAddPickedImages,
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : "Failed to paste image");
+    },
+  });
 
   const handlePickImagesFromMenu = useCallback(async () => {
     try {
@@ -500,12 +513,14 @@ export function SidechatComposerBar({
       }
 
       if (uploadedAttachments.length > 0) {
-        onChangeAttachments([...attachments, ...uploadedAttachments]);
+        const next = [...latestAttachmentsRef.current, ...uploadedAttachments];
+        latestAttachmentsRef.current = next;
+        onChangeAttachments(next);
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to upload file");
     }
-  }, [attachments, callUploadFile, onChangeAttachments, t, toast]);
+  }, [callUploadFile, onChangeAttachments, t, toast]);
 
   // Exact Paseo `+` Attachment Menu (`Add image`, `Add issue or PR`, `...pluginAttachmentSources`, `Upload file`)
   const plusMenuOptions = useMemo<MenuOption[]>(() => {
@@ -664,9 +679,11 @@ export function SidechatComposerBar({
 
   const removeAttachmentById = useCallback(
     (id: string) => {
-      onChangeAttachments(attachments.filter((item) => item.id !== id));
+      const next = latestAttachmentsRef.current.filter((item) => item.id !== id);
+      latestAttachmentsRef.current = next;
+      onChangeAttachments(next);
     },
-    [attachments, onChangeAttachments],
+    [onChangeAttachments],
   );
 
   // --- Paseo `@files`, `/commands`, and `/skills` Autocomplete ---
@@ -1350,6 +1367,7 @@ export function SidechatComposerBar({
               style={{ width: "100%", flexShrink: 1 }}
             >
               <TextInput
+                ref={setInputNode}
                 multiline
                 scrollEnabled={composerInputSizing.scrollEnabled}
                 value={draft}
@@ -1401,7 +1419,6 @@ export function SidechatComposerBar({
                       }
                     : undefined,
                 )}
-                {...composerPasteImageProps(handleAddPickedImages)}
                 style={[
                   {
                     width: "100%",
