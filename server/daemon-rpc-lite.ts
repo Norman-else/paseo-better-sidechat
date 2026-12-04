@@ -87,6 +87,7 @@ function parseTargetEndpoint(listen: string):
 export class PaseoDaemonRpcLite {
   private socket: Duplex | null = null;
   private connected = false;
+  private uploadedImageAttachmentsSupported = false;
   private readBuf: Buffer = Buffer.alloc(0);
   private fragOpcode = 0;
   private fragChunks: Buffer[] = [];
@@ -99,6 +100,10 @@ export class PaseoDaemonRpcLite {
 
   get isConnected(): boolean {
     return this.connected && this.socket !== null && !this.socket.destroyed;
+  }
+
+  get supportsUploadedImageAttachments(): boolean {
+    return this.uploadedImageAttachmentsSupported;
   }
 
   async connect(): Promise<void> {
@@ -317,6 +322,11 @@ export class PaseoDaemonRpcLite {
         : {};
 
     if (msgType === "status" && payload.status === "server_info") {
+      const features =
+        payload.features && typeof payload.features === "object"
+          ? (payload.features as Record<string, unknown>)
+          : null;
+      this.uploadedImageAttachmentsSupported = features?.uploadedImageAttachments === true;
       onWelcome?.();
       return;
     }

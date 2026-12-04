@@ -43,9 +43,11 @@ import {
 } from "react-native";
 import { z } from "zod";
 import {
+  buildImageDataUri,
   deriveEffectivePromptLabel,
   splitSidechatAttachmentsForSubmit,
   type SidechatComposerAttachment,
+  type SidechatTimelineImage,
   type SidechatWireAgentAttachment,
 } from "../shared/attachments";
 import {
@@ -70,6 +72,7 @@ import {
   type SidechatThread,
   starterSuggestionsRpc,
   updateThreadRpc,
+  uploadFileRpc,
 } from "../shared/contracts";
 import {
   DEFAULT_SIDECHAT_SETTINGS,
@@ -107,6 +110,11 @@ import {
   consumeSidechatHandoff,
   subscribeSidechatHandoff,
 } from "./handoff";
+import {
+  primeUploadedImageCache,
+  SidechatImageLightbox,
+  type LightboxImagePreview,
+} from "./image-attachments";
 import { useMessages } from "./messages";
 import { type MenuOption, PopoverMenu } from "./popover-menu";
 import { Spinner } from "./spinner";
@@ -252,6 +260,7 @@ function SidechatSurface({
   const callUpdateThread = useRpc(updateThreadRpc);
   const callMainContext = useRpc(mainContextRpc);
   const callStarterSuggestions = useRpc(starterSuggestionsRpc);
+  const callUploadFile = useRpc(uploadFileRpc);
 
   const threadsQueryKey = useMemo(
     () => ["sidechat-threads", host.id, workspaceId, mainAgentId ?? "workspace"] as const,
@@ -563,6 +572,7 @@ function SidechatSurface({
   const [threadMenuOpen, setThreadMenuOpen] = useState(false);
   const [outlineMenuOpen, setOutlineMenuOpen] = useState(false);
   const [contextPreviewOpen, setContextPreviewOpen] = useState(false);
+  const [lightboxPreview, setLightboxPreview] = useState<LightboxImagePreview | null>(null);
 
   // Scroll management & initial-send coordination
   const scrollRef = useRef<NativeScrollView | null>(null);
@@ -635,10 +645,10 @@ function SidechatSurface({
             setLastUsage(snapshot.agent.lastUsage);
           }
           setTimelineState((prev) => {
-            const optimistic = prev.items.filter(
-              (i): i is SidechatUserItem => i.kind === "user_message" && Boolean(i.optimistic),
+            const previousUsers = prev.items.filter(
+              (i): i is SidechatUserItem => i.kind === "user_message",
             );
-            return fromTimelineSnapshot(snapshot, optimistic);
+            return fromTimelineSnapshot(snapshot, previousUsers);
           });
           setSyncedTimelineAgentId(activeSideAgentId);
         }
@@ -846,6 +856,71 @@ function SidechatSurface({
     });
   }, []);
 
+  const prepareAttachmentsForSend = useCallback(
+    async (
+      sourceAttachments: readonly SidechatComposerAttachment[],
+    ): Promise<{
+      images: Array<{ data: string; mimeType: string }>;
+      attachments: SidechatWireAgentAttachment[];
+      timelineImages: SidechatTimelineImage[];
+    }> => {
+      const nonImages = sourceAttachments.filter((a) => a.kind !== "image");
+      const imageEntries = sourceAttachments.filter(
+        (a): a is Extract<SidechatComposerAttachment, { kind: "image" }> => a.kind === "image",
+      );
+      const base = splitSidechatAttachmentsForSubmit(nonImages);
+      if (imageEntries.length === 0) {
+        return { images: [], attachments: base.attachments, timelineImages: [] };
+      }
+
+      const wireImages: Array<{ data: string; mimeType: string }> = [];
+      const wireAttachments: SidechatWireAgentAttachment[] = [...base.attachments];
+      const timelineImages: SidechatTimelineImage[] = [];
+
+      for (const img of imageEntries) {
+        const dataUri = buildImageDataUri(img.mimeType, img.dataBase64);
+        try {
+          const uploaded = await callUploadFile({
+            fileName: img.fileName,
+            mimeType: img.mimeType,
+            dataBase64: img.dataBase64,
+            role: "image",
+          });
+          if (uploaded.supportsUploadedImageAttachments && uploaded.attachment.role === "image") {
+            primeUploadedImageCache(uploaded.attachment.path, dataUri);
+            wireAttachments.push(uploaded.attachment);
+            timelineImages.push({
+              id: uploaded.attachment.id,
+              fileName: uploaded.attachment.fileName,
+              mimeType: uploaded.attachment.mimeType,
+              size: uploaded.attachment.size,
+              path: uploaded.attachment.path,
+              dataUri,
+            });
+            continue;
+          }
+        } catch {
+          // Fall back to inline base64 images when upload is unavailable.
+        }
+
+        wireImages.push({
+          data: img.dataBase64,
+          mimeType: img.mimeType,
+        });
+        timelineImages.push({
+          id: img.id,
+          fileName: img.fileName,
+          mimeType: img.mimeType,
+          size: img.size,
+          dataUri,
+        });
+      }
+
+      return { images: wireImages, attachments: wireAttachments, timelineImages };
+    },
+    [callUploadFile],
+  );
+
   const dispatchExistingThreadMessage = useCallback(
     async (
       targetSideAgentId: string,
@@ -861,9 +936,17 @@ function SidechatSurface({
         restoreItemOnError?: QueuedSidechatMessage;
       },
     ): Promise<boolean> => {
-      const { images, attachments: wireAttachments } = splitSidechatAttachmentsForSubmit(
-        payload.attachments,
-      );
+      const optimisticImages: SidechatTimelineImage[] = payload.attachments
+        .filter(
+          (a): a is Extract<SidechatComposerAttachment, { kind: "image" }> => a.kind === "image",
+        )
+        .map((img) => ({
+          id: img.id,
+          fileName: img.fileName,
+          mimeType: img.mimeType,
+          size: img.size,
+          dataUri: buildImageDataUri(img.mimeType, img.dataBase64),
+        }));
       const effectiveLabel = deriveEffectivePromptLabel(payload.text, payload.attachments);
       const clientMessageId = makeClientMessageId();
 
@@ -893,20 +976,22 @@ function SidechatSurface({
 
       setTimelineState((prev) => ({
         ...appendOptimisticUserMessage(prev, {
-          text: composed.trim() ? composed : effectiveLabel,
+          text: composed.trim() ? composed : optimisticImages.length > 0 ? "" : effectiveLabel,
+          images: optimisticImages,
           clientMessageId,
         }),
         isTurnActive: true,
       }));
 
       try {
+        const prepared = await prepareAttachmentsForSend(payload.attachments);
         await paseo.agents.ref(targetSideAgentId).send(composed, {
           messageId: clientMessageId,
           ...(options?.activeTurnBehavior
             ? { activeTurnBehavior: options.activeTurnBehavior }
             : {}),
-          images,
-          attachments: wireAttachments,
+          images: prepared.images,
+          attachments: prepared.attachments,
         });
         void callUpdateThread({
           agentId: targetSideAgentId,
@@ -937,6 +1022,7 @@ function SidechatSurface({
       callMainContext,
       callUpdateThread,
       paseo,
+      prepareAttachmentsForSend,
       queryClient,
       threadsQueryKey,
       toast,
@@ -1015,8 +1101,17 @@ function SidechatSurface({
       }
 
       stickToBottomRef.current = true;
-      const { images, attachments: wireAttachments } =
-        splitSidechatAttachmentsForSubmit(activeAttachments);
+      const optimisticImages: SidechatTimelineImage[] = activeAttachments
+        .filter(
+          (a): a is Extract<SidechatComposerAttachment, { kind: "image" }> => a.kind === "image",
+        )
+        .map((img) => ({
+          id: img.id,
+          fileName: img.fileName,
+          mimeType: img.mimeType,
+          size: img.size,
+          dataUri: buildImageDataUri(img.mimeType, img.dataBase64),
+        }));
       const effectiveLabel = deriveEffectivePromptLabel(trimmed, activeAttachments);
       const clientMessageId = makeClientMessageId();
 
@@ -1027,9 +1122,10 @@ function SidechatSurface({
         setTimelineState(
           appendOptimisticUserMessage(createEmptyTimelineState(), {
             text: composeSidechatPrompt({
-              text: effectiveLabel,
+              text: trimmed || (optimisticImages.length > 0 ? "" : effectiveLabel),
               quotedSelection: quoteToSend,
             }),
+            images: optimisticImages,
             clientMessageId,
           }),
         );
@@ -1040,33 +1136,41 @@ function SidechatSurface({
               ? `${effectiveProvider}/${effectiveModelId}`
               : undefined;
 
-          const created = await callCreateThread({
-            workspaceId,
-            parentAgentId: mainAgentId,
-            cwd: effectiveCwd,
-            prompt: trimmed,
-            titleSeed: effectiveLabel,
-            clientMessageId,
-            providerModel,
-            modeId: effectiveModeId,
-            thinkingOptionId: effectiveThinkingId,
-            providerOptions: tabState.draftOptions,
-            fastMode: Boolean(effectiveOptions.fast_mode),
-            attachMainContext: attachContextNow,
-            quotedSelection: quoteToSend,
-            deferInitialSend: true,
-          });
+          const [created, prepared] = await Promise.all([
+            callCreateThread({
+              workspaceId,
+              parentAgentId: mainAgentId,
+              cwd: effectiveCwd,
+              prompt: trimmed,
+              titleSeed: effectiveLabel,
+              clientMessageId,
+              providerModel,
+              modeId: effectiveModeId,
+              thinkingOptionId: effectiveThinkingId,
+              providerOptions: tabState.draftOptions,
+              fastMode: Boolean(effectiveOptions.fast_mode),
+              attachMainContext: attachContextNow,
+              quotedSelection: quoteToSend,
+              deferInitialSend: true,
+            }),
+            prepareAttachmentsForSend(activeAttachments),
+          ]);
 
           pendingInitialSendRef.current = {
             agentId: created.thread.agentId,
             sentPrompt: created.sentPrompt,
             clientMessageId,
-            images,
-            attachments: wireAttachments,
+            images: prepared.images,
+            attachments: prepared.attachments,
           };
           setTimelineState(
             appendOptimisticUserMessage(createEmptyTimelineState(), {
-              text: created.sentPrompt.trim() ? created.sentPrompt : effectiveLabel,
+              text: created.sentPrompt.trim()
+                ? created.sentPrompt
+                : prepared.timelineImages.length > 0
+                  ? ""
+                  : effectiveLabel,
+              images: prepared.timelineImages,
               clientMessageId,
             }),
           );
@@ -1120,6 +1224,7 @@ function SidechatSurface({
       callUpdateThread,
       dispatchExistingThreadMessage,
       patchTabState,
+      prepareAttachmentsForSend,
       queryClient,
       threads,
       threadsQueryKey,
@@ -2190,6 +2295,7 @@ function SidechatSurface({
                     compact={compact}
                     locale={locale}
                     t={t}
+                    onOpenImage={setLightboxPreview}
                     canInsertToMain={Boolean(mainComposer)}
                     canSendToMain={Boolean(mainAgentId)}
                     onToggleItem={handleToggleItem}
@@ -2212,6 +2318,7 @@ function SidechatSurface({
                   compact={compact}
                   locale={locale}
                   t={t}
+                  onOpenImage={setLightboxPreview}
                   canInsertToMain={Boolean(mainComposer)}
                   canSendToMain={Boolean(mainAgentId)}
                   onToggleItem={handleToggleItem}
@@ -2321,6 +2428,7 @@ function SidechatSurface({
         shortcutLabel={shortcutLabel}
         attachments={composerAttachments}
         onChangeAttachments={setComposerAttachments}
+        onOpenImage={setLightboxPreview}
         onUploadingCountChange={setUploadingCount}
         hasMainAgent={Boolean(mainAgentId)}
         shouldAttachMainContext={shouldAttachMainContext}
@@ -2407,6 +2515,12 @@ function SidechatSurface({
           )}
         </Modal.Content>
       </Modal>
+
+      {/* Full-size Image Preview Lightbox (composer & sent user messages) */}
+      <SidechatImageLightbox
+        preview={lightboxPreview}
+        onClose={() => setLightboxPreview(null)}
+      />
     </View>
   );
 }

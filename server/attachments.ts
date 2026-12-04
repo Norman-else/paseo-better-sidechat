@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { mkdir, open, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
 import vm from "node:vm";
 import {
   findSvgIconProblem,
@@ -309,6 +309,67 @@ export function extractAttachmentSourcesFromClientBundle(
   }
 
   return collected;
+}
+
+const READ_UPLOAD_OPEN_FLAGS =
+  process.platform === "win32" ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW;
+
+/**
+ * Safely reads an uploaded image strictly inside `<paseoHome>/uploads`, mirroring Paseo's own
+ * `readUploadedImageFile` boundary check so symlinks or path traversal outside uploads are rejected.
+ */
+export async function readUploadedImageWithinPaseoHome(input: {
+  paseoHome: string;
+  path: string;
+  mimeType?: string;
+}): Promise<{ dataBase64: string; mimeType: string; size: number }> {
+  const uploadsRootPath = join(input.paseoHome, "uploads");
+  let uploadsRoot: string;
+  try {
+    uploadsRoot = await realpath(uploadsRootPath);
+  } catch {
+    throw new Error("Uploaded image path is outside the uploads directory.");
+  }
+
+  const candidatePath = input.path.trim();
+  if (!candidatePath) {
+    throw new Error("Uploaded image path is outside the uploads directory.");
+  }
+
+  let resolvedPath: string;
+  try {
+    resolvedPath = await realpath(candidatePath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new Error(`Uploaded image not found: ${basename(candidatePath)}`);
+    }
+    throw error;
+  }
+
+  const rel = relative(uploadsRoot, resolvedPath);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error("Uploaded image path is outside the uploads directory.");
+  }
+
+  const handle = await open(resolvedPath, READ_UPLOAD_OPEN_FLAGS);
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      throw new Error("Uploaded image path is not a regular file.");
+    }
+    if (stats.size > FILE_UPLOAD_MAX_BYTES) {
+      throw new Error(`Uploaded image exceeds maximum upload size (50 MB).`);
+    }
+    const bytes = await handle.readFile();
+    return {
+      dataBase64: bytes.toString("base64"),
+      mimeType: input.mimeType?.trim() || "image/png",
+      size: bytes.byteLength,
+    };
+  } finally {
+    await handle.close();
+  }
 }
 
 export class SidechatAttachmentService {
@@ -713,7 +774,11 @@ export class SidechatAttachmentService {
     fileName: string;
     mimeType: string;
     dataBase64: string;
-  }): Promise<UploadedFileAttachmentData> {
+    role?: "image";
+  }): Promise<{
+    attachment: UploadedFileAttachmentData;
+    supportsUploadedImageAttachments: boolean;
+  }> {
     const bytes = Buffer.from(input.dataBase64, "base64");
     if (bytes.byteLength > FILE_UPLOAD_MAX_BYTES) {
       throw new Error(`File exceeds maximum upload size (50 MB): ${input.fileName}`);
@@ -722,8 +787,9 @@ export class SidechatAttachmentService {
     const safeName = sanitizeUploadFileName(input.fileName);
     const mimeType = input.mimeType.trim() || "application/octet-stream";
 
-    // Ensure `this.paseoHomeDir` is resolved from the active daemon instance when reachable
-    await this.getConnectedHostClient().catch(() => null);
+    // Ensure `this.paseoHomeDir` and daemon capability flags are resolved when reachable.
+    const client = await this.getConnectedHostClient().catch(() => null);
+    const supportsUploadedImageAttachments = Boolean(client?.supportsUploadedImageAttachments);
     const homeBase = process.env.PASEO_HOME?.trim() || this.paseoHomeDir;
 
     const id = `upload_${randomUUID()}`;
@@ -733,13 +799,32 @@ export class SidechatAttachmentService {
     await writeFile(targetPath, bytes);
 
     return {
-      type: "uploaded_file",
-      id,
-      fileName: safeName,
-      mimeType,
-      size: bytes.byteLength,
-      path: targetPath,
+      attachment: {
+        type: "uploaded_file",
+        id,
+        fileName: safeName,
+        mimeType,
+        size: bytes.byteLength,
+        path: targetPath,
+        ...(input.role === "image" && supportsUploadedImageAttachments
+          ? { role: "image" as const }
+          : {}),
+      },
+      supportsUploadedImageAttachments,
     };
+  }
+
+  async readUploadedImage(input: {
+    path: string;
+    mimeType?: string;
+  }): Promise<{ dataBase64: string; mimeType: string; size: number }> {
+    await this.getConnectedHostClient().catch(() => null);
+    const homeBase = process.env.PASEO_HOME?.trim() || this.paseoHomeDir;
+    return readUploadedImageWithinPaseoHome({
+      paseoHome: homeBase,
+      path: input.path,
+      mimeType: input.mimeType,
+    });
   }
 
   async searchWorkspaceFiles(input: {

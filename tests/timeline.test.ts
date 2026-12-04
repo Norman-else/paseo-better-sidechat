@@ -829,3 +829,129 @@ test("fromTimelineSnapshot settles stale running tool calls when agent is idle o
   assert.equal(groups[0].isLoading, false);
   assert.equal(groups[1].isLoading, true);
 });
+
+test("user_message images survive optimistic -> stream -> snapshot transitions and image-only outlines", () => {
+  const localDataUri = "data:image/png;base64,iVBORw0KGgo=";
+  let state = appendOptimisticUserMessage(createEmptyTimelineState(), {
+    text: "hello",
+    clientMessageId: "cm_img_1",
+    images: [
+      {
+        id: "img_local_1",
+        fileName: "image.png",
+        mimeType: "image/png",
+        size: 1600,
+        dataUri: localDataUri,
+      },
+    ],
+    timestamp: "2026-12-04T02:00:00Z",
+  });
+
+  // 1. Daemon 0.18 stream confirms user_message with persisted uploaded image path (no inline dataUri).
+  const streamed = applyTimelineStreamEvent(state, {
+    agentId: "a1",
+    seq: 1,
+    epoch: "e-img",
+    timestamp: "2026-12-04T02:00:01Z",
+    event: {
+      type: "timeline",
+      provider: "claude",
+      turnId: "t1",
+      item: {
+        type: "user_message",
+        text: "hello",
+        messageId: "m1",
+        clientMessageId: "cm_img_1",
+        images: [
+          {
+            id: "upload_abc",
+            fileName: "image.png",
+            mimeType: "image/png",
+            size: 1600,
+            path: "/Users/test/.paseo/uploads/upload_abc/image.png",
+          },
+        ],
+      } as never,
+    },
+  });
+  state = streamed.state;
+
+  const confirmedUser = state.items[0];
+  assert.ok(confirmedUser && confirmedUser.kind === "user_message");
+  assert.equal(confirmedUser.optimistic, false);
+  assert.equal(confirmedUser.images?.length, 1);
+  assert.equal(confirmedUser.images?.[0]?.id, "upload_abc");
+  assert.equal(confirmedUser.images?.[0]?.path, "/Users/test/.paseo/uploads/upload_abc/image.png");
+  // Instant preview dataUri is preserved from the optimistic entry so the thumbnail never flickers.
+  assert.equal(confirmedUser.images?.[0]?.dataUri, localDataUri);
+
+  // 2. Snapshot refetch preserves confirmed images + dataUri AND extracts image-only history entries.
+  const previousUsers = state.items.filter((i) => i.kind === "user_message");
+  const refetched = fromTimelineSnapshot(
+    {
+      epoch: "e-img",
+      window: { minSeq: 0, maxSeq: 2, nextSeq: 3 },
+      agent: { status: "idle" },
+      entries: [
+        {
+          provider: "claude",
+          turnId: "t1",
+          timestamp: "2026-12-04T02:00:01Z",
+          seqStart: 1,
+          seqEnd: 1,
+          item: {
+            type: "user_message",
+            text: "hello",
+            messageId: "m1",
+            clientMessageId: "cm_img_1",
+            images: [
+              {
+                id: "upload_abc",
+                fileName: "image.png",
+                mimeType: "image/png",
+                size: 1600,
+                path: "/Users/test/.paseo/uploads/upload_abc/image.png",
+              },
+            ],
+          } as never,
+        },
+        {
+          provider: "claude",
+          turnId: "t2",
+          timestamp: "2026-12-04T02:01:00Z",
+          seqStart: 2,
+          seqEnd: 2,
+          item: {
+            type: "user_message",
+            text: "",
+            messageId: "m2",
+            images: [
+              {
+                id: "upload_def",
+                fileName: "diagram.webp",
+                mimeType: "image/webp",
+                size: 4200,
+                path: "/Users/test/.paseo/uploads/upload_def/diagram.webp",
+              },
+            ],
+          } as never,
+        },
+      ],
+    },
+    previousUsers,
+  );
+
+  assert.equal(refetched.items.length, 2);
+  const first = refetched.items[0];
+  const second = refetched.items[1];
+  assert.ok(first && first.kind === "user_message");
+  assert.ok(second && second.kind === "user_message");
+  assert.equal(first.images?.[0]?.dataUri, localDataUri);
+  assert.equal(second.body, "");
+  assert.equal(second.images?.[0]?.fileName, "diagram.webp");
+
+  const outline = extractPromptOutline(refetched.items);
+  assert.equal(outline.length, 2);
+  assert.equal(outline[0]?.preview, "hello");
+  assert.equal(outline[1]?.preview, "diagram.webp");
+});

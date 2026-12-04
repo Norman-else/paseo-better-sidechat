@@ -152,9 +152,26 @@ export const uploadedFileAttachmentSchema = z.object({
   mimeType: z.string().min(1),
   size: z.number().int().nonnegative(),
   path: z.string().min(1),
+  role: z.literal("image").optional(),
 });
 
 export type UploadedFileAttachmentData = z.infer<typeof uploadedFileAttachmentSchema>;
+
+export interface SidechatTimelineImage {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  /** Daemon host path under `<paseoHome>/uploads/...` when persisted by Paseo 0.18+. */
+  path?: string;
+  /** Inline `data:<mime>;base64,...` preview URI when available locally. */
+  dataUri?: string;
+}
+
+export function buildImageDataUri(mimeType: string, dataBase64: string): string {
+  const safeMime = mimeType.trim() || "image/png";
+  return `data:${safeMime};base64,${dataBase64}`;
+}
 
 export const discoveredAttachmentSourceSchema = z.object({
   key: z.string().min(1),

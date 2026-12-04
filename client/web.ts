@@ -235,6 +235,21 @@ export function watchPopoverDismiss(scopeId: string, close: () => void): () => v
   };
 }
 
+export function watchEscapeKey(onEscape: () => void): () => void {
+  if (Platform.OS !== "web" || typeof window === "undefined") return () => {};
+  const onKey = (ev: DomEvent) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
+      onEscape();
+    }
+  };
+  window.addEventListener("keydown", onKey, true);
+  return () => {
+    window.removeEventListener("keydown", onKey, true);
+  };
+}
+
 /**
  * Watches text selections made OUTSIDE this Sidechat panel (e.g., in the main Claude chat or diff)
  * so the user can attach a highlighted snippet into Sidechat in one click.

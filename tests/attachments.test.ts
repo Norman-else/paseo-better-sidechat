@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { findSvgIconProblem } from "@getpaseo/plugin";
-import { extractAttachmentSourcesFromClientBundle } from "../server/attachments";
+import {
+  extractAttachmentSourcesFromClientBundle,
+  readUploadedImageWithinPaseoHome,
+} from "../server/attachments";
 import {
   deriveEffectivePromptLabel,
   detectForgeFromRemoteUrl,
@@ -179,4 +185,52 @@ test("extractAttachmentSourcesFromClientBundle extracts Jira-style plugin attach
   assert.equal(extracted[0]?.searchPlaceholder, "Ticket key, number or text");
   assert.equal(extracted[0]?.icon, "Ticket");
   assert.equal(extracted[0]?.searchMethod, "jira.search");
+});
+
+test("readUploadedImageWithinPaseoHome reads files inside uploads and blocks traversal or symlink escape", async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), "sidechat-upload-read-test-"));
+  try {
+    const paseoHome = join(sandbox, "paseo-home");
+    const uploadDir = join(paseoHome, "uploads", "upload_123");
+    const outsideFile = join(sandbox, "secret.txt");
+    mkdirSync(uploadDir, { recursive: true });
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const validPath = join(uploadDir, "shot.png");
+    writeFileSync(validPath, pngBytes);
+    writeFileSync(outsideFile, "top-secret");
+    const escapeSymlink = join(uploadDir, "escape.png");
+    symlinkSync(outsideFile, escapeSymlink);
+
+    const loaded = await readUploadedImageWithinPaseoHome({
+      paseoHome,
+      path: validPath,
+      mimeType: "image/png",
+    });
+    assert.equal(loaded.mimeType, "image/png");
+    assert.equal(loaded.size, pngBytes.byteLength);
+    assert.equal(loaded.dataBase64, pngBytes.toString("base64"));
+
+    await assert.rejects(
+      () =>
+        readUploadedImageWithinPaseoHome({
+          paseoHome,
+          path: outsideFile,
+          mimeType: "image/png",
+        }),
+      /outside the uploads directory/i,
+    );
+
+    await assert.rejects(
+      () =>
+        readUploadedImageWithinPaseoHome({
+          paseoHome,
+          path: escapeSymlink,
+          mimeType: "image/png",
+        }),
+      /outside the uploads directory/i,
+    );
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
 });

@@ -7,6 +7,7 @@ import type {
 } from "@getpaseo/protocol/agent-types";
 import type { SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import type { ChatDisplayMode } from "./appearance";
+import type { SidechatTimelineImage } from "./attachments";
 import { parseSidechatUserMessage } from "./context";
 
 export type PaseoAgentTimelineEvent =
@@ -40,6 +41,7 @@ export type SidechatUserItem = {
   body: string;
   mainContext: string | null;
   quotedSelection: string | null;
+  images?: SidechatTimelineImage[];
   messageId?: string;
   clientMessageId?: string;
   turnId?: string;
@@ -221,10 +223,60 @@ function toolKey(turnId: string | undefined, callId: string): string {
   return turnId ? `turn:${encodeURIComponent(turnId)}/${encodeURIComponent(callId)}` : callId;
 }
 
+export function extractProtocolUserImages(rawItem: unknown): SidechatTimelineImage[] {
+  if (!rawItem || typeof rawItem !== "object") return [];
+  const rawImages = (rawItem as { images?: unknown }).images;
+  if (!Array.isArray(rawImages) || rawImages.length === 0) return [];
+  const parsed: SidechatTimelineImage[] = [];
+  for (let i = 0; i < rawImages.length; i += 1) {
+    const entry = rawImages[i];
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `img:${i}`;
+    const fileName =
+      typeof rec.fileName === "string" && rec.fileName.trim() ? rec.fileName.trim() : "image.png";
+    const mimeType =
+      typeof rec.mimeType === "string" && rec.mimeType.trim() ? rec.mimeType.trim() : "image/png";
+    const size = typeof rec.size === "number" && Number.isFinite(rec.size) && rec.size >= 0 ? rec.size : 0;
+    const path = typeof rec.path === "string" && rec.path.trim() ? rec.path.trim() : undefined;
+    const dataUri =
+      typeof rec.dataUri === "string" && rec.dataUri.startsWith("data:")
+        ? rec.dataUri
+        : typeof rec.data === "string" && rec.data.trim()
+          ? `data:${mimeType};base64,${rec.data.trim()}`
+          : undefined;
+    if (!path && !dataUri) continue;
+    parsed.push({ id, fileName, mimeType, size, ...(path ? { path } : {}), ...(dataUri ? { dataUri } : {}) });
+  }
+  return parsed;
+}
+
+function mergeUserImages(
+  incoming: readonly SidechatTimelineImage[] | undefined,
+  previous: readonly SidechatTimelineImage[] | undefined,
+): SidechatTimelineImage[] | undefined {
+  const nextList = incoming ?? [];
+  const prevList = previous ?? [];
+  if (nextList.length === 0) {
+    return prevList.length > 0 ? [...prevList] : undefined;
+  }
+  if (prevList.length === 0) {
+    return [...nextList];
+  }
+  return nextList.map((img, index) => {
+    if (img.dataUri) return img;
+    const matched =
+      prevList.find((p) => (img.path && p.path === img.path) || p.id === img.id) ??
+      (prevList.length === nextList.length ? prevList[index] : undefined);
+    return matched?.dataUri ? { ...img, dataUri: matched.dataUri } : img;
+  });
+}
+
 function makeUserItem(
   id: string,
   text: string,
   meta: {
+    images?: readonly SidechatTimelineImage[];
     messageId?: string;
     clientMessageId?: string;
     turnId?: string;
@@ -233,6 +285,7 @@ function makeUserItem(
   },
 ): SidechatUserItem {
   const parsed = parseSidechatUserMessage(text);
+  const images = meta.images && meta.images.length > 0 ? [...meta.images] : undefined;
   return {
     kind: "user_message",
     id,
@@ -240,6 +293,7 @@ function makeUserItem(
     body: parsed.body,
     mainContext: parsed.mainContext,
     quotedSelection: parsed.quotedSelection,
+    ...(images ? { images } : {}),
     messageId: meta.messageId,
     clientMessageId: meta.clientMessageId,
     turnId: meta.turnId,
@@ -342,7 +396,7 @@ export interface SnapshotInput {
 
 export function fromTimelineSnapshot(
   snapshot: SnapshotInput,
-  previousOptimistic: ReadonlyArray<SidechatUserItem> = [],
+  previousUsers: ReadonlyArray<SidechatUserItem> = [],
 ): TimelineState {
   const isTurnActive =
     snapshot.agent?.status === "running" || Boolean(snapshot.agent?.activeTurn?.turnId);
@@ -350,6 +404,13 @@ export function fromTimelineSnapshot(
   const items: SidechatItem[] = [];
   const seenClientIds = new Set<string>();
   const seenUserBodies = new Set<string>();
+
+  const prevByClientId = new Map<string, SidechatUserItem>();
+  const prevByMessageId = new Map<string, SidechatUserItem>();
+  for (const prev of previousUsers) {
+    if (prev.clientMessageId) prevByClientId.set(prev.clientMessageId, prev);
+    if (prev.messageId) prevByMessageId.set(prev.messageId, prev);
+  }
 
   snapshot.entries.forEach((entry, index) => {
     const isLast = index === snapshot.entries.length - 1;
@@ -359,13 +420,22 @@ export function fromTimelineSnapshot(
     switch (item.type) {
       case "user_message": {
         if (item.clientMessageId) seenClientIds.add(item.clientMessageId);
+        const prevMatched =
+          (item.clientMessageId ? prevByClientId.get(item.clientMessageId) : undefined) ??
+          (item.messageId ? prevByMessageId.get(item.messageId) : undefined);
+        const mergedImages = mergeUserImages(
+          extractProtocolUserImages(item),
+          prevMatched?.images,
+        );
         const userItem = makeUserItem(item.messageId ? `msg:${item.messageId}` : baseId, item.text, {
+          images: mergedImages,
           messageId: item.messageId,
           clientMessageId: item.clientMessageId,
           turnId,
           timestamp,
+          optimistic: false,
         });
-        seenUserBodies.add(userItem.body);
+        if (userItem.body) seenUserBodies.add(userItem.body);
         items.push(userItem);
         break;
       }
@@ -542,9 +612,10 @@ export function fromTimelineSnapshot(
 
   // Preserve any in-flight optimistic user messages not yet echoed in the snapshot.
   const finalItems = [...settledItems];
-  for (const pending of previousOptimistic) {
+  for (const pending of previousUsers) {
+    if (pending.optimistic === false) continue;
     if (pending.clientMessageId && seenClientIds.has(pending.clientMessageId)) continue;
-    if (seenUserBodies.has(pending.body)) continue;
+    if (pending.body && seenUserBodies.has(pending.body)) continue;
     finalItems.push(pending);
   }
 
@@ -559,10 +630,16 @@ export function fromTimelineSnapshot(
 
 export function appendOptimisticUserMessage(
   state: TimelineState,
-  input: { text: string; clientMessageId: string; timestamp?: string },
+  input: {
+    text: string;
+    clientMessageId: string;
+    images?: readonly SidechatTimelineImage[];
+    timestamp?: string;
+  },
 ): TimelineState {
   const timestamp = input.timestamp ?? new Date().toISOString();
   const userItem = makeUserItem(`optimistic:${input.clientMessageId}`, input.text, {
+    images: input.images,
     clientMessageId: input.clientMessageId,
     timestamp,
     optimistic: true,
@@ -882,15 +959,18 @@ export function applyTimelineStreamEvent(
 
       if (item.type === "user_message") {
         const baseItems = settleThoughtsAndStreaming(state.items, true);
+        const incomingImages = extractProtocolUserImages(item);
         if (item.clientMessageId) {
           const matchIdx = baseItems.findIndex(
             (entry) => entry.kind === "user_message" && entry.clientMessageId === item.clientMessageId,
           );
           if (matchIdx >= 0) {
+            const prevUser = baseItems[matchIdx] as SidechatUserItem;
             const confirmed = makeUserItem(
-              item.messageId ? `msg:${item.messageId}` : baseItems[matchIdx].id,
+              item.messageId ? `msg:${item.messageId}` : prevUser.id,
               item.text,
               {
+                images: mergeUserImages(incomingImages, prevUser.images),
                 messageId: item.messageId,
                 clientMessageId: item.clientMessageId,
                 turnId,
@@ -910,10 +990,12 @@ export function applyTimelineStreamEvent(
           item.messageId ? `msg:${item.messageId}` : `user:${seq ?? Date.now()}`,
           item.text,
           {
+            images: incomingImages,
             messageId: item.messageId,
             clientMessageId: item.clientMessageId,
             turnId,
             timestamp,
+            optimistic: false,
           },
         );
         return {
@@ -1801,7 +1883,12 @@ export function extractPromptOutline(items: ReadonlyArray<SidechatItem>): Prompt
   for (const item of items) {
     if (item.kind !== "user_message") continue;
     index += 1;
-    const singleLine = item.body.replace(/\s+/g, " ").trim();
+    const rawPreview =
+      item.body.replace(/\s+/g, " ").trim() ||
+      (item.images && item.images.length > 0
+        ? item.images.map((img) => img.fileName).join(", ")
+        : "");
+    const singleLine = rawPreview || "[Image]";
     outline.push({
       id: item.id,
       promptIndex: index,

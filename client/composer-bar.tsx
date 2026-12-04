@@ -21,6 +21,7 @@ import {
   type QueuedSidechatMessage,
 } from "../shared/queue";
 import {
+  buildImageDataUri,
   FILE_UPLOAD_MAX_BYTES,
   formatFileSizeCompact,
   resolveForgePresentation,
@@ -73,6 +74,10 @@ import {
   type ComposerAutocompleteOption,
 } from "./composer-autocomplete-popover";
 import { ContextWindowPopover } from "./context-window-popover";
+import {
+  SidechatImageThumbnailTile,
+  type LightboxImagePreview,
+} from "./image-attachments";
 import type { useMessages } from "./messages";
 import { type MenuOption, PopoverMenu } from "./popover-menu";
 import { Spinner } from "./spinner";
@@ -137,6 +142,7 @@ export interface SidechatComposerBarProps {
   // Paseo Attachments (`+` menu & attachment tray)
   attachments: readonly SidechatComposerAttachment[];
   onChangeAttachments(next: SidechatComposerAttachment[]): void;
+  onOpenImage?(preview: LightboxImagePreview): void;
   onUploadingCountChange?(count: number): void;
 
   // Main session context & quote selection
@@ -197,6 +203,7 @@ export function SidechatComposerBar({
   shortcutLabel: _shortcutLabel,
   attachments,
   onChangeAttachments,
+  onOpenImage,
   onUploadingCountChange,
   hasMainAgent,
   shouldAttachMainContext,
@@ -1139,6 +1146,7 @@ export function SidechatComposerBar({
                   alignItems: "center",
                   flexWrap: "wrap",
                   gap: 8,
+                  overflow: "visible",
                 }}
               >
                 {/* Pending file upload pills */}
@@ -1171,19 +1179,35 @@ export function SidechatComposerBar({
                   </View>
                 ))}
 
-                {/* Attached Images, Files, Issues/PRs, and Plugin Resources (e.g. Jira tickets) */}
+                {/* Attached Images (Paseo 48x48 rounded thumbnail + floating hover close badge), Files, Issues/PRs, and Plugin Resources */}
                 {attachments.map((att) => {
+                  if (att.kind === "image") {
+                    return (
+                      <SidechatImageThumbnailTile
+                        key={att.id}
+                        image={{
+                          fileName: att.fileName,
+                          mimeType: att.mimeType,
+                          dataUri: buildImageDataUri(att.mimeType, att.dataBase64),
+                        }}
+                        theme={theme}
+                        palette={palette}
+                        isTouch={isTouch}
+                        openAccessibilityLabel={att.fileName}
+                        removeAccessibilityLabel={t("removeAttachment", { name: att.fileName })}
+                        onOpen={onOpenImage}
+                        onRemove={() => removeAttachmentById(att.id)}
+                      />
+                    );
+                  }
+
                   let pillTitle = "";
                   let pillSubtitle: string | null = null;
                   let pillIconName: string | null = null;
                   let pillIconSvg: string | null = null;
                   let externalUrl: string | null = null;
 
-                  if (att.kind === "image") {
-                    pillTitle = att.fileName;
-                    pillSubtitle = formatFileSizeCompact(att.size);
-                    pillIconName = "Image";
-                  } else if (att.kind === "file") {
+                  if (att.kind === "file") {
                     pillTitle = att.attachment.fileName;
                     pillSubtitle = formatFileSizeCompact(att.attachment.size);
                     pillIconName = "Paperclip";

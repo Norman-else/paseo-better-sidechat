@@ -16,6 +16,7 @@ import {
   listTimelinePluginsRpc,
   mainContextRpc,
   preferencesRpc,
+  readUploadedImageRpc,
   searchAttachmentSourceRpc,
   slashCommandsRpc,
   starterSuggestionsRpc,
@@ -860,9 +861,13 @@ export default function contribute(server: PluginServerContext) {
     attachmentService.searchPluginAttachmentSource({ pluginId, searchMethod, query }),
   );
 
-  server.handle(uploadFileRpc, async ({ fileName, mimeType, dataBase64 }) => ({
-    attachment: await attachmentService.uploadFile({ fileName, mimeType, dataBase64 }),
-  }));
+  server.handle(uploadFileRpc, async ({ fileName, mimeType, dataBase64, role }) =>
+    attachmentService.uploadFile({ fileName, mimeType, dataBase64, role }),
+  );
+
+  server.handle(readUploadedImageRpc, async ({ path, mimeType }) =>
+    attachmentService.readUploadedImage({ path, mimeType }),
+  );
 
   server.handle(workspaceFilesRpc, async ({ cwd, query, limit }) =>
     attachmentService.searchWorkspaceFiles({ cwd, query, limit }),

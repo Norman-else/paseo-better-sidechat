@@ -225,9 +225,24 @@ export const uploadFileRpc = defineRpc({
     fileName: z.string().min(1),
     mimeType: z.string().min(1),
     dataBase64: z.string(),
+    role: z.literal("image").optional(),
   }),
   output: z.object({
     attachment: uploadedFileAttachmentSchema,
+    supportsUploadedImageAttachments: z.boolean().optional(),
+  }),
+});
+
+export const readUploadedImageRpc = defineRpc({
+  name: "sidechat.attachments.read_uploaded_image",
+  input: z.object({
+    path: z.string().min(1),
+    mimeType: z.string().optional(),
+  }),
+  output: z.object({
+    dataBase64: z.string(),
+    mimeType: z.string(),
+    size: z.number().int().nonnegative(),
   }),
 });
 

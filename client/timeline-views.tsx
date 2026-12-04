@@ -26,6 +26,10 @@ import {
   type EvaluatedExternalTimelinePlugin,
   ExternalPluginTimelineItemView,
 } from "./external-timeline-plugins";
+import {
+  SidechatImageThumbnailTile,
+  type LightboxImagePreview,
+} from "./image-attachments";
 import type { useMessages } from "./messages";
 import { Spinner } from "./spinner";
 import { codeScopeProps, pointerCursorStyle } from "./web";
@@ -39,6 +43,7 @@ interface SharedRowVisualProps {
   compact: boolean;
   locale: string;
   t: TranslateFn;
+  onOpenImage?(preview: LightboxImagePreview): void;
 }
 
 const USER_COLLAPSE_CHAR_LIMIT = 360;
@@ -51,15 +56,20 @@ const UserMessageRow = memo(function UserMessageRow({
   appearance,
   compact,
   t,
+  onOpenImage,
 }: SharedRowVisualProps & { item: SidechatUserItem }) {
   const [expandedText, setExpandedText] = useState(false);
   const [showContext, setShowContext] = useState(false);
   const [showQuote, setShowQuote] = useState(false);
   const { colors } = theme;
 
+  const images = item.images ?? [];
+  const hasImages = images.length > 0;
+  const hasBodyText = item.body.trim().length > 0;
   const lineCount = item.body.split("\n").length;
   const isLong =
-    item.body.length > USER_COLLAPSE_CHAR_LIMIT || lineCount > USER_COLLAPSE_LINE_LIMIT;
+    hasBodyText &&
+    (item.body.length > USER_COLLAPSE_CHAR_LIMIT || lineCount > USER_COLLAPSE_LINE_LIMIT);
   const displayedText =
     isLong && !expandedText
       ? item.body
@@ -78,10 +88,11 @@ const UserMessageRow = memo(function UserMessageRow({
           backgroundColor: palette.userBubbleBg,
           borderWidth: 1,
           borderColor: palette.userBubbleBorder,
-          borderRadius: 10,
-          paddingHorizontal: 11,
-          paddingVertical: 8,
-          gap: 6,
+          borderRadius: 16,
+          borderTopRightRadius: 4,
+          paddingHorizontal: 14,
+          paddingVertical: 11,
+          gap: 8,
           opacity: item.optimistic ? 0.82 : 1,
         }}
       >
@@ -205,16 +216,40 @@ const UserMessageRow = memo(function UserMessageRow({
           </View>
         ) : null}
 
-        <Text
-          selectable
-          style={{
-            fontSize: appearance.contentFontSize,
-            lineHeight: appearance.contentLineHeight,
-            color: colors.foreground,
-          }}
-        >
-          {displayedText}
-        </Text>
+        {hasImages ? (
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              gap: 8,
+            }}
+          >
+            {images.map((img) => (
+              <SidechatImageThumbnailTile
+                key={img.id}
+                image={img}
+                theme={theme}
+                palette={palette}
+                isTouch={compact}
+                openAccessibilityLabel={img.fileName}
+                onOpen={onOpenImage}
+              />
+            ))}
+          </View>
+        ) : null}
+
+        {hasBodyText || !hasImages ? (
+          <Text
+            selectable
+            style={{
+              fontSize: appearance.contentFontSize,
+              lineHeight: appearance.contentLineHeight,
+              color: colors.foreground,
+            }}
+          >
+            {displayedText}
+          </Text>
+        ) : null}
 
         {isLong ? (
           <Pressable
@@ -1018,6 +1053,7 @@ export function SidechatTimelineRowView({
   compact,
   locale,
   t,
+  onOpenImage,
   canInsertToMain,
   canSendToMain,
   onToggleItem,
@@ -1037,7 +1073,7 @@ export function SidechatTimelineRowView({
   onInsertToMain(question: string | null, answer: string): void;
   onSendToMain(question: string | null, answer: string): void;
 }) {
-  const shared = { theme, palette, appearance, compact, locale, t };
+  const shared = { theme, palette, appearance, compact, locale, t, onOpenImage };
   switch (row.kind) {
     case "user_message":
       return <UserMessageRow {...shared} item={row.item} />;
