@@ -161,32 +161,103 @@ export function sameHostAppearance(a: HostAppearanceSettings, b: HostAppearanceS
   );
 }
 
-export function parseRgb(color: string): [number, number, number] | null {
-  const hex = /^#([0-9a-f]{6})(?:[0-9a-f]{2})?$/i.exec(color.trim());
-  if (hex) {
+export function parseRgba(color: string): [number, number, number, number] | null {
+  const trimmed = color.trim();
+  if (trimmed.toLowerCase() === "transparent") {
+    return [0, 0, 0, 0];
+  }
+  const hex8 = /^#([0-9a-f]{6})([0-9a-f]{2})$/i.exec(trimmed);
+  if (hex8) {
     return [
-      parseInt(hex[1].slice(0, 2), 16),
-      parseInt(hex[1].slice(2, 4), 16),
-      parseInt(hex[1].slice(4, 6), 16),
+      parseInt(hex8[1].slice(0, 2), 16),
+      parseInt(hex8[1].slice(2, 4), 16),
+      parseInt(hex8[1].slice(4, 6), 16),
+      parseInt(hex8[2], 16) / 255,
     ];
   }
-  const short = /^#([0-9a-f]{3})$/i.exec(color.trim());
-  if (short) {
+  const hex6 = /^#([0-9a-f]{6})$/i.exec(trimmed);
+  if (hex6) {
     return [
-      parseInt(short[1][0] + short[1][0], 16),
-      parseInt(short[1][1] + short[1][1], 16),
-      parseInt(short[1][2] + short[1][2], 16),
+      parseInt(hex6[1].slice(0, 2), 16),
+      parseInt(hex6[1].slice(2, 4), 16),
+      parseInt(hex6[1].slice(4, 6), 16),
+      1,
     ];
   }
-  const rgbMatch = /^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/i.exec(color.trim());
+  const hex4 = /^#([0-9a-f]{3})([0-9a-f])$/i.exec(trimmed);
+  if (hex4) {
+    return [
+      parseInt(hex4[1][0] + hex4[1][0], 16),
+      parseInt(hex4[1][1] + hex4[1][1], 16),
+      parseInt(hex4[1][2] + hex4[1][2], 16),
+      parseInt(hex4[2] + hex4[2], 16) / 255,
+    ];
+  }
+  const hex3 = /^#([0-9a-f]{3})$/i.exec(trimmed);
+  if (hex3) {
+    return [
+      parseInt(hex3[1][0] + hex3[1][0], 16),
+      parseInt(hex3[1][1] + hex3[1][1], 16),
+      parseInt(hex3[1][2] + hex3[1][2], 16),
+      1,
+    ];
+  }
+  const rgbMatch =
+    /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d*\.?\d+)(%?))?\s*\)$/i.exec(
+      trimmed,
+    );
   if (rgbMatch) {
+    let alpha = 1;
+    if (rgbMatch[4] !== undefined) {
+      const parsedAlpha = Number(rgbMatch[4]);
+      if (Number.isFinite(parsedAlpha)) {
+        alpha = rgbMatch[5] === "%" ? parsedAlpha / 100 : parsedAlpha;
+      }
+    }
     return [
-      Math.min(255, Number(rgbMatch[1])),
-      Math.min(255, Number(rgbMatch[2])),
-      Math.min(255, Number(rgbMatch[3])),
+      Math.max(0, Math.min(255, Math.round(Number(rgbMatch[1])))),
+      Math.max(0, Math.min(255, Math.round(Number(rgbMatch[2])))),
+      Math.max(0, Math.min(255, Math.round(Number(rgbMatch[3])))),
+      Math.max(0, Math.min(1, alpha)),
     ];
   }
   return null;
+}
+
+export function parseRgb(color: string): [number, number, number] | null {
+  const rgba = parseRgba(color);
+  return rgba ? [rgba[0], rgba[1], rgba[2]] : null;
+}
+
+function formatHexChannel(value: number): string {
+  return Math.max(0, Math.min(255, Math.round(value)))
+    .toString(16)
+    .padStart(2, "0");
+}
+
+function formatHexColor(r: number, g: number, b: number, alpha = 1): string {
+  const rgb = `#${formatHexChannel(r)}${formatHexChannel(g)}${formatHexChannel(b)}`;
+  if (alpha >= 1) return rgb;
+  return `${rgb}${formatHexChannel(alpha * 255)}`;
+}
+
+/**
+ * Composites a potentially translucent foreground color (such as Paseo's
+ * 8-digit hex `#rrggbbaa` or `rgba(...)` border tokens) over an opaque backdrop,
+ * matching Paseo's `paintHexOver`.
+ */
+export function compositeOver(foreground: string, backdrop: string): string {
+  const fg = parseRgba(foreground);
+  if (!fg) return foreground;
+  if (fg[3] >= 1) return formatHexColor(fg[0], fg[1], fg[2]);
+  const bg = parseRgba(backdrop);
+  if (!bg) return foreground;
+  const alpha = fg[3];
+  return formatHexColor(
+    fg[0] * alpha + bg[0] * (1 - alpha),
+    fg[1] * alpha + bg[1] * (1 - alpha),
+    fg[2] * alpha + bg[2] * (1 - alpha),
+  );
 }
 
 export function isDarkSurface(surfaceColor: string): boolean {
@@ -197,41 +268,59 @@ export function isDarkSurface(surfaceColor: string): boolean {
 }
 
 export function mixColor(foreground: string, background: string, alpha: number): string {
-  const fg = parseRgb(foreground);
-  const bg = parseRgb(background);
+  const fg = parseRgba(foreground);
+  const bg = parseRgba(background);
   if (!fg || !bg) return background;
   const clamped = Math.max(0, Math.min(1, alpha));
-  return (
-    "#" +
-    fg
-      .map((channel, index) =>
-        Math.round(channel * clamped + bg[index] * (1 - clamped))
-          .toString(16)
-          .padStart(2, "0"),
-      )
-      .join("")
+  const fgWeight = clamped * fg[3];
+  const bgAlpha = bg[3];
+
+  if (bgAlpha >= 1) {
+    return formatHexColor(
+      fg[0] * fgWeight + bg[0] * (1 - fgWeight),
+      fg[1] * fgWeight + bg[1] * (1 - fgWeight),
+      fg[2] * fgWeight + bg[2] * (1 - fgWeight),
+    );
+  }
+
+  const outAlpha = fgWeight + bgAlpha * (1 - fgWeight);
+  if (outAlpha <= 0) return "#00000000";
+  return formatHexColor(
+    (fg[0] * fgWeight + bg[0] * bgAlpha * (1 - fgWeight)) / outAlpha,
+    (fg[1] * fgWeight + bg[1] * bgAlpha * (1 - fgWeight)) / outAlpha,
+    (fg[2] * fgWeight + bg[2] * bgAlpha * (1 - fgWeight)) / outAlpha,
+    outAlpha,
   );
 }
 
 export function deriveSidechatPalette(colors: PluginTheme["colors"]): DerivedPalette {
-  const dark = isDarkSurface(colors.surface0);
+  const surface0 = colors.surface0;
+  const surface1 = compositeOver(colors.surface1, surface0);
+  const surface2 = compositeOver(colors.surface2, surface1);
+  const border = compositeOver(colors.border, surface0);
+  const foreground = compositeOver(colors.foreground, surface0);
+  const foregroundMuted = compositeOver(colors.foregroundMuted, surface0);
+  const accent = compositeOver(colors.accent, surface0);
+  const statusWarning = compositeOver(colors.statusWarning, surface0);
+  const statusDanger = compositeOver(colors.statusDanger, surface0);
+  const statusSuccess = compositeOver(colors.statusSuccess, surface0);
+  const dark = isDarkSurface(surface0);
+
   return {
     dark,
-    borderAccent: dark
-      ? mixColor(colors.foreground, colors.border, 0.05)
-      : mixColor(colors.surface0, colors.border, 0.35),
-    foregroundExtraMuted: mixColor(colors.foregroundMuted, colors.surface1, dark ? 0.36 : 0.42),
-    userBubbleBg: mixColor(colors.accent, colors.surface1, dark ? 0.14 : 0.09),
-    userBubbleBorder: mixColor(colors.accent, colors.border, dark ? 0.32 : 0.24),
-    thoughtBg: mixColor(colors.foregroundMuted, colors.surface0, dark ? 0.08 : 0.05),
-    thoughtBorder: mixColor(colors.foregroundMuted, colors.border, 0.35),
+    borderAccent: mixColor(foreground, border, dark ? 0.05 : 0.06),
+    foregroundExtraMuted: mixColor(foregroundMuted, surface1, dark ? 0.36 : 0.42),
+    userBubbleBg: mixColor(accent, surface1, dark ? 0.14 : 0.09),
+    userBubbleBorder: mixColor(accent, border, dark ? 0.32 : 0.24),
+    thoughtBg: mixColor(foregroundMuted, surface0, dark ? 0.08 : 0.05),
+    thoughtBorder: mixColor(foregroundMuted, border, 0.35),
     toolBg: colors.surface1,
     toolHoverBg: colors.surface2,
-    codeBg: mixColor(colors.surface2, colors.surface0, dark ? 0.55 : 0.65),
-    accentSoftBg: mixColor(colors.accent, colors.surface0, dark ? 0.18 : 0.12),
-    accentSoftBorder: mixColor(colors.accent, colors.border, dark ? 0.45 : 0.35),
-    warningSoftBg: mixColor(colors.statusWarning, colors.surface0, dark ? 0.18 : 0.12),
-    dangerSoftBg: mixColor(colors.statusDanger, colors.surface0, dark ? 0.18 : 0.12),
-    successSoftBg: mixColor(colors.statusSuccess, colors.surface0, dark ? 0.18 : 0.12),
+    codeBg: mixColor(surface2, surface0, dark ? 0.55 : 0.65),
+    accentSoftBg: mixColor(accent, surface0, dark ? 0.18 : 0.12),
+    accentSoftBorder: mixColor(accent, border, dark ? 0.45 : 0.35),
+    warningSoftBg: mixColor(statusWarning, surface0, dark ? 0.18 : 0.12),
+    dangerSoftBg: mixColor(statusDanger, surface0, dark ? 0.18 : 0.12),
+    successSoftBg: mixColor(statusSuccess, surface0, dark ? 0.18 : 0.12),
   };
 }

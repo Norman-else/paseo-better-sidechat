@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  compositeOver,
   deriveSidechatPalette,
   isDarkSurface,
   isSafeFontFamily,
+  mixColor,
   parseHostAppearanceSettings,
+  parseRgb,
+  parseRgba,
 } from "../shared/appearance";
 
 test("parseHostAppearanceSettings matches Paseo defaults when storage is empty", () => {
@@ -105,4 +109,85 @@ test("isDarkSurface and deriveSidechatPalette adapt across dark and light Paseo 
   assert.equal(darkPalette.dark, true);
   assert.equal(darkPalette.borderAccent, "#303033");
   assert.match(darkPalette.foregroundExtraMuted, /^#[0-9a-f]{6}$/);
+});
+
+test("parseRgba and compositeOver preserve alpha channels for 8-digit hex and rgba() tokens", () => {
+  assert.deepEqual(parseRgba("#fafafa14"), [250, 250, 250, 0x14 / 255]);
+  assert.deepEqual(parseRgba("#fff0"), [255, 255, 255, 0]);
+  assert.deepEqual(parseRgba("rgba(255, 255, 255, 0.08)"), [255, 255, 255, 0.08]);
+  assert.deepEqual(parseRgba("rgb(255 255 255 / 10%)"), [255, 255, 255, 0.1]);
+  assert.deepEqual(parseRgba("transparent"), [0, 0, 0, 0]);
+
+  assert.equal(compositeOver("#ffffff14", "#000000"), "#141414");
+  assert.equal(compositeOver("rgba(255, 255, 255, 0.08)", "#000000"), "#141414");
+  assert.equal(compositeOver("#18181b1a", "#ffffff"), "#e7e7e8");
+  assert.equal(compositeOver("#27272a", "#18181b"), "#27272a");
+
+  // Direct mixColor over a translucent background preserves alpha instead of turning solid white.
+  const mixedTranslucent = mixColor("#ffffff", "#ffffff14", 0.05);
+  assert.match(mixedTranslucent, /^#[0-9a-f]{8}$/);
+  const parsedMixed = parseRgba(mixedTranslucent);
+  assert.ok(parsedMixed && parsedMixed[3] < 0.2);
+});
+
+test("deriveSidechatPalette keeps borders subtle when Paseo provides translucent border colors", () => {
+  const oledDarkPalette = deriveSidechatPalette({
+    surface0: "#000000",
+    surface1: "#0a0a0a",
+    surface2: "#181818",
+    border: "#fafafa14",
+    foreground: "#fafafa",
+    foregroundMuted: "#a1a1aa",
+    accent: "#20744a",
+    accentForeground: "#ffffff",
+    statusSuccess: "#16a34a",
+    statusWarning: "#d97706",
+    statusDanger: "#dc2626",
+  });
+
+  assert.equal(oledDarkPalette.dark, true);
+  assert.match(oledDarkPalette.borderAccent, /^#[0-9a-f]{6}$/);
+  const borderAccentRgb = parseRgb(oledDarkPalette.borderAccent);
+  assert.ok(borderAccentRgb);
+  assert.ok(borderAccentRgb[0] < 48 && borderAccentRgb[1] < 48 && borderAccentRgb[2] < 48);
+
+  const focusedBorderRgb = parseRgb(mixColor("#fafafa", oledDarkPalette.borderAccent, 0.14));
+  assert.ok(focusedBorderRgb);
+  assert.ok(focusedBorderRgb[0] < 80 && focusedBorderRgb[1] < 80 && focusedBorderRgb[2] < 80);
+
+  const rgbaDarkPalette = deriveSidechatPalette({
+    surface0: "#000000",
+    surface1: "#0a0a0a",
+    surface2: "#181818",
+    border: "rgba(255, 255, 255, 0.08)",
+    foreground: "#ffffff",
+    foregroundMuted: "#a1a1aa",
+    accent: "#20744a",
+    accentForeground: "#ffffff",
+    statusSuccess: "#16a34a",
+    statusWarning: "#d97706",
+    statusDanger: "#dc2626",
+  });
+  const rgbaBorderAccentRgb = parseRgb(rgbaDarkPalette.borderAccent);
+  assert.ok(rgbaBorderAccentRgb);
+  assert.ok(rgbaBorderAccentRgb[0] < 48 && rgbaBorderAccentRgb[1] < 48 && rgbaBorderAccentRgb[2] < 48);
+
+  const translucentLightPalette = deriveSidechatPalette({
+    surface0: "#ffffff",
+    surface1: "#f4f4f5",
+    surface2: "#e4e4e7",
+    border: "#18181b1a",
+    foreground: "#18181b",
+    foregroundMuted: "#71717a",
+    accent: "#20744a",
+    accentForeground: "#ffffff",
+    statusSuccess: "#16a34a",
+    statusWarning: "#d97706",
+    statusDanger: "#dc2626",
+  });
+  assert.equal(translucentLightPalette.dark, false);
+  const lightBorderRgb = parseRgb(translucentLightPalette.borderAccent);
+  assert.ok(lightBorderRgb);
+  // Subtle light gray border, neither pitch black nor invisible pure white.
+  assert.ok(lightBorderRgb[0] >= 180 && lightBorderRgb[0] <= 230);
 });
