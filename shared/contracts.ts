@@ -7,7 +7,7 @@ import {
 } from "./attachments";
 import { slashCommandItemSchema, workspaceFileEntrySchema } from "./autocomplete";
 import { sidechatSettingsSchema } from "./settings";
-import { starterPromptItemSchema } from "./starters";
+import { starterPromptItemSchema, starterSuggestionTargetSchema } from "./starters";
 
 export const preferencesRpc = defineRpc({
   name: "sidechat.preferences.get",
@@ -310,6 +310,7 @@ export const starterSuggestionsRpc = defineRpc({
     workspaceId: z.string().optional(),
     projectId: z.string().optional(),
     locale: z.string().default("en"),
+    target: starterSuggestionTargetSchema.default("sidechat"),
     mode: z.enum(["instant", "ai"]).default("instant"),
     forceRefresh: z.boolean().default(false),
   }),

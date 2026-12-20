@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildAiMainNextPromptsPrompt,
   buildAiStarterGenerationPrompt,
+  buildContextualMainNextPrompts,
   buildContextualStarterPrompts,
   buildRecencyWeightedStarterDigest,
   computeMainStarterFingerprint,
   detectConversationLanguage,
   parseAiStarterResponse,
   resolveStarterHelperSafetyConfig,
+  shouldAutoGenerateMainNextPrompts,
   shouldUseAiStarters,
   type TimelineEntryLike,
 } from "../shared/starters";
+import { sidechatSettings } from "../shared/settings";
 
 test("detectConversationLanguage detects Chinese conversation even with heavy English code and English Paseo UI locale", () => {
   const entries: TimelineEntryLike[] = [
@@ -459,4 +463,161 @@ test("resolveStarterHelperSafetyConfig disables built-in Claude tools and prefer
     }),
     { allowed: true },
   );
+});
+
+test("shouldAutoGenerateMainNextPrompts only triggers on completed foreground main turns", () => {
+  const baseAgent = {
+    background: false,
+    title: "Learn OpenAI Agents SDK basics",
+    labels: {},
+    metadata: {},
+  };
+
+  assert.equal(
+    shouldAutoGenerateMainNextPrompts({
+      enabled: true,
+      starterModelMode: "smart",
+      outcomeKind: "completed",
+      agent: baseAgent,
+      ephemeralTitle: "Sidechat follow-up generator",
+    }),
+    true,
+  );
+
+  // Disabled in settings or AI off
+  assert.equal(
+    shouldAutoGenerateMainNextPrompts({
+      enabled: false,
+      starterModelMode: "smart",
+      outcomeKind: "completed",
+      agent: baseAgent,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoGenerateMainNextPrompts({
+      enabled: true,
+      starterModelMode: "off",
+      outcomeKind: "completed",
+      agent: baseAgent,
+    }),
+    false,
+  );
+
+  // Non-completed turns
+  assert.equal(
+    shouldAutoGenerateMainNextPrompts({
+      enabled: true,
+      starterModelMode: "smart",
+      outcomeKind: "canceled",
+      agent: baseAgent,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoGenerateMainNextPrompts({
+      enabled: true,
+      starterModelMode: "smart",
+      outcomeKind: "failed",
+      agent: baseAgent,
+    }),
+    false,
+  );
+
+  // Background, sidechat, and ephemeral helper agents must never recursively trigger
+  assert.equal(
+    shouldAutoGenerateMainNextPrompts({
+      enabled: true,
+      starterModelMode: "smart",
+      outcomeKind: "completed",
+      agent: { ...baseAgent, background: true },
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoGenerateMainNextPrompts({
+      enabled: true,
+      starterModelMode: "smart",
+      outcomeKind: "completed",
+      agent: { ...baseAgent, labels: { "paseo-better-sidechat": "1" } },
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoGenerateMainNextPrompts({
+      enabled: true,
+      starterModelMode: "smart",
+      outcomeKind: "completed",
+      agent: { ...baseAgent, metadata: { "paseo-better-sidechat.ephemeral": "next-prompts" } },
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoGenerateMainNextPrompts({
+      enabled: true,
+      starterModelMode: "smart",
+      outcomeKind: "completed",
+      agent: { ...baseAgent, title: "Sidechat follow-up generator" },
+      ephemeralTitle: "Sidechat follow-up generator",
+    }),
+    false,
+  );
+});
+
+test("buildContextualMainNextPrompts and buildAiMainNextPromptsPrompt speak directly to the main agent", () => {
+  const entries: TimelineEntryLike[] = [
+    {
+      item: {
+        type: "user_message",
+        id: "u1",
+        text: "带我学习下 OpenAI Agents SDK 基础",
+      },
+    },
+    {
+      item: {
+        type: "assistant_message",
+        id: "a1",
+        text: [
+          "今天先讲了循环、Agent、Runner 和结果字段。",
+          "后续课程：",
+          "- 工具：手写 `FunctionTool`、`@function_tool` 装饰器、MCP 接入",
+          "下一课讲工具。可以先带着一个问题去看：Navi 的 `ask_customer` 为什么不用装饰器？",
+        ].join("\n"),
+      },
+    },
+  ];
+
+  const nextPrompts = buildContextualMainNextPrompts({
+    title: "Learn OpenAI Agents SDK basics",
+    status: "idle",
+    entries,
+    fallbackLocale: "zh-CN",
+  });
+  assert.ok(nextPrompts.length >= 3 && nextPrompts.length <= 4);
+  assert.ok(
+    nextPrompts.every((p) => !p.prompt.includes("主会话")),
+    `Main next prompts should speak directly to the main agent, got: ${JSON.stringify(nextPrompts)}`,
+  );
+
+  // Empty timeline yields empty list (never clutters brand-new empty native chats)
+  assert.deepEqual(
+    buildContextualMainNextPrompts({ entries: [], fallbackLocale: "zh-CN" }),
+    [],
+  );
+
+  const aiPrompt = buildAiMainNextPromptsPrompt({
+    latestTurnBlock: "下一课讲工具：FunctionTool 与 @function_tool",
+    languageTag: "zh-CN",
+  });
+  assert.ok(aiPrompt.includes("DIRECT MAIN-THREAD CONTINUATION"));
+  assert.ok(aiPrompt.includes("Simplified Chinese"));
+  assert.ok(aiPrompt.includes('priority="HIGHEST"'));
+});
+
+test("sidechatSettings v5 migration defaults showMainChatNextPrompts to true and preserves explicit false", () => {
+  const migratedDefault = sidechatSettings.migrate?.({ showComposerPill: true }, 4);
+  assert.equal((migratedDefault as { showMainChatNextPrompts?: boolean })?.showMainChatNextPrompts, true);
+
+  const migratedFalse = sidechatSettings.migrate?.({ showMainChatNextPrompts: false }, 4);
+  assert.equal((migratedFalse as { showMainChatNextPrompts?: boolean })?.showMainChatNextPrompts, false);
 });

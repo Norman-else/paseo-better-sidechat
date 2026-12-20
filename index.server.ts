@@ -41,17 +41,22 @@ import {
   type StarterModelMode,
 } from "./shared/settings";
 import {
+  buildAiMainNextPromptsPrompt,
   buildAiStarterGenerationPrompt,
+  buildContextualMainNextPrompts,
   buildContextualStarterPrompts,
   buildDefaultStarterPrompts,
   buildRecencyWeightedStarterDigest,
   computeMainStarterFingerprint,
   detectConversationLanguage,
+  MAIN_NEXT_PROMPT_SYSTEM_PROMPT,
   parseAiStarterResponse,
   resolveStarterHelperSafetyConfig,
+  shouldAutoGenerateMainNextPrompts,
   shouldUseAiStarters,
   STARTER_GENERATOR_SYSTEM_PROMPT,
   type StarterPromptItem,
+  type StarterSuggestionTarget,
 } from "./shared/starters";
 import { SidechatAttachmentService } from "./server/attachments";
 import {
@@ -894,236 +899,96 @@ export default function contribute(server: PluginServerContext) {
     output: await attachmentService.invokeExternalPlugin({ pluginId, method, params }),
   }));
 
-  server.handle(
-    starterSuggestionsRpc,
-    async (
-      { agentId, workspaceId, projectId, locale, mode, forceRefresh },
-      { paseo },
-    ): Promise<{
-      starters: StarterPromptItem[];
-      source: "default" | "contextual" | "ai";
-      canRefineWithAi: boolean;
-      cacheKey: string | null;
-      modelId?: string | null;
-    }> => {
-      try {
-        const prefs = await readSettings();
-        const starterModelMode = prefs.starterModelMode ?? "smart";
-        const timeline = await paseo.agents.ref(agentId).timeline.refetch({
-          direction: "tail",
-          limit: 120,
-        });
+  const resolveStarterSuggestionsForAgent = async (input: {
+    agentId: string;
+    workspaceId?: string;
+    projectId?: string;
+    locale: string;
+    target: StarterSuggestionTarget;
+    mode: "instant" | "ai";
+    forceRefresh: boolean;
+    paseo: ServerPaseoApi;
+  }): Promise<{
+    starters: StarterPromptItem[];
+    source: "default" | "contextual" | "ai";
+    canRefineWithAi: boolean;
+    cacheKey: string | null;
+    modelId?: string | null;
+  }> => {
+    const { agentId, workspaceId, projectId, locale, target, mode, forceRefresh, paseo } = input;
+    const emptyFallback = () => ({
+      starters: target === "main_chat" ? [] : buildDefaultStarterPrompts(locale),
+      source: "default" as const,
+      canRefineWithAi: false,
+      cacheKey: null,
+      modelId: null,
+    });
 
-        if (timeline.error || !timeline.agent) {
-          return {
-            starters: buildDefaultStarterPrompts(locale),
-            source: "default",
-            canRefineWithAi: false,
-            cacheKey: null,
-            modelId: null,
-          };
-        }
+    try {
+      const prefs = await readSettings();
+      const starterModelMode = prefs.starterModelMode ?? "smart";
+      const timeline = await paseo.agents.ref(agentId).timeline.refetch({
+        direction: "tail",
+        limit: 120,
+      });
 
-        const hasMessages = timeline.entries.some(
-          (e) =>
-            (e.item.type === "user_message" && e.item.text.trim().length > 0) ||
-            (e.item.type === "assistant_message" && e.item.text.trim().length > 0),
+      if (timeline.error || !timeline.agent) {
+        return emptyFallback();
+      }
+
+      const hasAssistantMessage = timeline.entries.some(
+        (e) => e.item.type === "assistant_message" && e.item.text.trim().length > 0,
+      );
+      const hasAnyMessage =
+        hasAssistantMessage ||
+        timeline.entries.some(
+          (e) => e.item.type === "user_message" && e.item.text.trim().length > 0,
         );
 
-        if (!hasMessages) {
+      if (target === "main_chat" ? !hasAssistantMessage : !hasAnyMessage) {
+        return emptyFallback();
+      }
+
+      const fingerprint = computeMainStarterFingerprint(
+        agentId,
+        timeline.agent.status,
+        timeline.entries,
+      );
+      const cacheKey =
+        target === "sidechat"
+          ? `${fingerprint}:${starterModelMode}`
+          : `${fingerprint}:${target}:${starterModelMode}`;
+
+      if (!forceRefresh && starterModelMode !== "off") {
+        const cached = aiStarterCache.get(cacheKey);
+        if (cached && cached.starters.length > 0) {
+          rememberAiStarters(cacheKey, cached);
           return {
-            starters: buildDefaultStarterPrompts(locale),
-            source: "default",
-            canRefineWithAi: false,
-            cacheKey: null,
-            modelId: null,
-          };
-        }
-
-        const fingerprint = computeMainStarterFingerprint(
-          agentId,
-          timeline.agent.status,
-          timeline.entries,
-        );
-        const cacheKey = `${fingerprint}:${starterModelMode}`;
-
-        if (!forceRefresh && starterModelMode !== "off") {
-          const cached = aiStarterCache.get(cacheKey);
-          if (cached && cached.starters.length > 0) {
-            rememberAiStarters(cacheKey, cached);
-            return {
-              starters: cached.starters,
-              source: "ai",
-              canRefineWithAi: false,
-              cacheKey,
-              modelId: cached.modelId,
-            };
-          }
-        }
-
-        const contextual = buildContextualStarterPrompts({
-          title: timeline.agent.title,
-          status: timeline.agent.status,
-          entries: timeline.entries,
-          fallbackLocale: locale,
-        });
-
-        if (starterModelMode === "off") {
-          return {
-            starters: contextual,
-            source: "contextual",
-            canRefineWithAi: false,
-            cacheKey,
-            modelId: null,
-          };
-        }
-
-        if (!shouldUseAiStarters({ starterModelMode, requestedMode: mode })) {
-          return {
-            starters: contextual,
-            source: "contextual",
-            canRefineWithAi: true,
-            cacheKey,
-            modelId: null,
-          };
-        }
-
-        const effectiveStarterModelMode: Exclude<StarterModelMode, "off"> = starterModelMode;
-
-        const generateWithModel = async (): Promise<CachedStarterResult | null> => {
-          const effectiveCwd = timeline.agent!.cwd || homedir();
-          const mainWorkspaceId = timeline.agent!.workspaceId ?? null;
-          const providerEntries = await loadProviderEntries(paseo, effectiveCwd);
-          const picked = pickStarterModel({
-            entries: providerEntries,
-            preferredProvider: timeline.agent!.provider,
-            preferredModel: timeline.agent!.model,
-            starterModelMode: effectiveStarterModelMode,
-          });
-          if (!picked) return null;
-
-          const safety = resolveStarterHelperSafetyConfig({
-            provider: picked.provider,
-            availableModes: picked.providerEntry?.modes,
-          });
-          if (!safety.allowed) return null;
-
-          const starterDigest = buildRecencyWeightedStarterDigest({
-            title: timeline.agent!.title,
-            cwd: effectiveCwd,
-            status: timeline.agent!.status,
-            entries: timeline.entries,
-          });
-          const { languageTag } = detectConversationLanguage(timeline.entries, locale);
-          const prompt = buildAiStarterGenerationPrompt({
-            latestTurnBlock: starterDigest.latestTurnBlock,
-            earlierBackgroundBlock: starterDigest.earlierBackgroundBlock,
-            languageTag,
-          });
-
-          try {
-            return await runInIsolatedStarterWorkspace({
-              paseo,
-              preferredProjectId: projectId,
-              mainWorkspaceId,
-              workspaceId,
-              effectiveCwd,
-              run: async ({ tempWorkspace }) => {
-                let tempHandle: Awaited<ReturnType<typeof tempWorkspace.agents.create>> | null =
-                  null;
-                let completedCleanly = false;
-
-                try {
-                  tempHandle = await tempWorkspace.agents.create({
-                    background: true,
-                    autoArchive: true,
-                    title: STARTER_WORKSPACE_TITLE,
-                    labels: {
-                      "paseo-better-sidechat.ephemeral": "starters",
-                    },
-                    config: {
-                      provider: picked.providerModel,
-                      ...(safety.modeId ? { modeId: safety.modeId } : {}),
-                      ...(picked.thinkingOptionId
-                        ? { thinkingOptionId: picked.thinkingOptionId }
-                        : {}),
-                      mcpServers: {},
-                      ...(safety.options ? { options: safety.options } : {}),
-                      systemPrompt: STARTER_GENERATOR_SYSTEM_PROMPT,
-                    },
-                    prompt,
-                  });
-
-                  const finished = await tempHandle.waitForFinish(30_000);
-                  completedCleanly =
-                    finished.status === "idle" || Boolean(finished.final?.archivedAt);
-                  let rawText = finished.lastMessage?.trim() ?? "";
-
-                  if (!rawText) {
-                    const tail = await tempHandle.timeline
-                      .refetch({ direction: "tail", limit: 10 })
-                      .catch(() => null);
-                    if (tail && !tail.error) {
-                      for (let i = tail.entries.length - 1; i >= 0; i--) {
-                        const item = tail.entries[i]?.item;
-                        if (item?.type === "assistant_message" && item.text.trim()) {
-                          rawText = item.text.trim();
-                          break;
-                        }
-                      }
-                    }
-                  }
-
-                  const parsed = rawText ? parseAiStarterResponse(rawText) : null;
-                  if (!parsed || parsed.length === 0) return null;
-
-                  // Pad to 4 items using non-duplicate contextual items if the model returned 2–3.
-                  const merged = [...parsed];
-                  for (const item of contextual) {
-                    if (merged.length >= 4) break;
-                    if (!merged.some((m) => m.title === item.title)) {
-                      merged.push(item);
-                    }
-                  }
-                  return {
-                    starters: merged.slice(0, 4),
-                    modelId: picked.providerModel,
-                  };
-                } finally {
-                  // When `autoArchive: true` finishes normally (`status === "idle"`), Paseo already
-                  // archived the ephemeral agent; only call `archive()` explicitly on timeout/error.
-                  if (tempHandle && !completedCleanly && !tempHandle.current()?.archivedAt) {
-                    await tempHandle.archive().catch(() => {});
-                  }
-                }
-              },
-            });
-          } catch {
-            return null;
-          }
-        };
-
-        let aiPromise = !forceRefresh ? inFlightAiStarters.get(cacheKey) : undefined;
-        if (!aiPromise) {
-          const promiseKey = forceRefresh ? `${cacheKey}:refresh:${Date.now()}` : cacheKey;
-          aiPromise = generateWithModel().finally(() => {
-            inFlightAiStarters.delete(promiseKey);
-          });
-          inFlightAiStarters.set(promiseKey, aiPromise);
-        }
-
-        const aiResult = await aiPromise;
-        if (aiResult && aiResult.starters.length > 0) {
-          rememberAiStarters(cacheKey, aiResult);
-          return {
-            starters: aiResult.starters,
+            starters: cached.starters,
             source: "ai",
             canRefineWithAi: false,
             cacheKey,
-            modelId: aiResult.modelId,
+            modelId: cached.modelId,
           };
         }
+      }
 
+      const contextual =
+        target === "main_chat"
+          ? buildContextualMainNextPrompts({
+              title: timeline.agent.title,
+              status: timeline.agent.status,
+              entries: timeline.entries,
+              fallbackLocale: locale,
+            })
+          : buildContextualStarterPrompts({
+              title: timeline.agent.title,
+              status: timeline.agent.status,
+              entries: timeline.entries,
+              fallbackLocale: locale,
+            });
+
+      if (starterModelMode === "off") {
         return {
           starters: contextual,
           source: "contextual",
@@ -1131,17 +996,223 @@ export default function contribute(server: PluginServerContext) {
           cacheKey,
           modelId: null,
         };
-      } catch {
+      }
+
+      if (!shouldUseAiStarters({ starterModelMode, requestedMode: mode })) {
         return {
-          starters: buildDefaultStarterPrompts(locale),
-          source: "default",
-          canRefineWithAi: false,
-          cacheKey: null,
+          starters: contextual,
+          source: "contextual",
+          canRefineWithAi: true,
+          cacheKey,
           modelId: null,
         };
       }
-    },
+
+      const effectiveStarterModelMode: Exclude<StarterModelMode, "off"> = starterModelMode;
+
+      const generateWithModel = async (): Promise<CachedStarterResult | null> => {
+        const effectiveCwd = timeline.agent!.cwd || homedir();
+        const mainWorkspaceId = timeline.agent!.workspaceId ?? null;
+        const providerEntries = await loadProviderEntries(paseo, effectiveCwd);
+        const picked = pickStarterModel({
+          entries: providerEntries,
+          preferredProvider: timeline.agent!.provider,
+          preferredModel: timeline.agent!.model,
+          starterModelMode: effectiveStarterModelMode,
+        });
+        if (!picked) return null;
+
+        const safety = resolveStarterHelperSafetyConfig({
+          provider: picked.provider,
+          availableModes: picked.providerEntry?.modes,
+        });
+        if (!safety.allowed) return null;
+
+        const starterDigest = buildRecencyWeightedStarterDigest({
+          title: timeline.agent!.title,
+          cwd: effectiveCwd,
+          status: timeline.agent!.status,
+          entries: timeline.entries,
+        });
+        const { languageTag } = detectConversationLanguage(timeline.entries, locale);
+        const prompt =
+          target === "main_chat"
+            ? buildAiMainNextPromptsPrompt({
+                latestTurnBlock: starterDigest.latestTurnBlock,
+                earlierBackgroundBlock: starterDigest.earlierBackgroundBlock,
+                languageTag,
+              })
+            : buildAiStarterGenerationPrompt({
+                latestTurnBlock: starterDigest.latestTurnBlock,
+                earlierBackgroundBlock: starterDigest.earlierBackgroundBlock,
+                languageTag,
+              });
+        const systemPrompt =
+          target === "main_chat" ? MAIN_NEXT_PROMPT_SYSTEM_PROMPT : STARTER_GENERATOR_SYSTEM_PROMPT;
+
+        try {
+          return await runInIsolatedStarterWorkspace({
+            paseo,
+            preferredProjectId: projectId,
+            mainWorkspaceId,
+            workspaceId,
+            effectiveCwd,
+            run: async ({ tempWorkspace }) => {
+              let tempHandle: Awaited<ReturnType<typeof tempWorkspace.agents.create>> | null = null;
+              let completedCleanly = false;
+
+              try {
+                tempHandle = await tempWorkspace.agents.create({
+                  background: true,
+                  autoArchive: true,
+                  title: STARTER_WORKSPACE_TITLE,
+                  labels: {
+                    "paseo-better-sidechat.ephemeral": target === "main_chat" ? "next-prompts" : "starters",
+                  },
+                  metadata: {
+                    "paseo-better-sidechat.ephemeral": target === "main_chat" ? "next-prompts" : "starters",
+                  },
+                  config: {
+                    provider: picked.providerModel,
+                    ...(safety.modeId ? { modeId: safety.modeId } : {}),
+                    ...(picked.thinkingOptionId
+                      ? { thinkingOptionId: picked.thinkingOptionId }
+                      : {}),
+                    mcpServers: {},
+                    ...(safety.options ? { options: safety.options } : {}),
+                    systemPrompt,
+                  },
+                  prompt,
+                });
+
+                const finished = await tempHandle.waitForFinish(30_000);
+                completedCleanly =
+                  finished.status === "idle" || Boolean(finished.final?.archivedAt);
+                let rawText = finished.lastMessage?.trim() ?? "";
+
+                if (!rawText) {
+                  const tail = await tempHandle.timeline
+                    .refetch({ direction: "tail", limit: 10 })
+                    .catch(() => null);
+                  if (tail && !tail.error) {
+                    for (let i = tail.entries.length - 1; i >= 0; i--) {
+                      const item = tail.entries[i]?.item;
+                      if (item?.type === "assistant_message" && item.text.trim()) {
+                        rawText = item.text.trim();
+                        break;
+                      }
+                    }
+                  }
+                }
+
+                const parsed = rawText ? parseAiStarterResponse(rawText) : null;
+                if (!parsed || parsed.length === 0) return null;
+
+                // For main chat keep 3–4 crisp AI suggestions without padding generic filler;
+                // for sidechat pad up to 4 items using non-duplicate contextual items if 2–3 returned.
+                const merged = [...parsed];
+                if (target === "sidechat") {
+                  for (const item of contextual) {
+                    if (merged.length >= 4) break;
+                    if (!merged.some((m) => m.title === item.title)) {
+                      merged.push(item);
+                    }
+                  }
+                }
+                return {
+                  starters: merged.slice(0, 4),
+                  modelId: picked.providerModel,
+                };
+              } finally {
+                // When `autoArchive: true` finishes normally (`status === "idle"`), Paseo already
+                // archived the ephemeral agent; only call `archive()` explicitly on timeout/error.
+                if (tempHandle && !completedCleanly && !tempHandle.current()?.archivedAt) {
+                  await tempHandle.archive().catch(() => {});
+                }
+              }
+            },
+          });
+        } catch {
+          return null;
+        }
+      };
+
+      let aiPromise = !forceRefresh ? inFlightAiStarters.get(cacheKey) : undefined;
+      if (!aiPromise) {
+        const promiseKey = forceRefresh ? `${cacheKey}:refresh:${Date.now()}` : cacheKey;
+        aiPromise = generateWithModel().finally(() => {
+          inFlightAiStarters.delete(promiseKey);
+        });
+        inFlightAiStarters.set(promiseKey, aiPromise);
+      }
+
+      const aiResult = await aiPromise;
+      if (aiResult && aiResult.starters.length > 0) {
+        rememberAiStarters(cacheKey, aiResult);
+        return {
+          starters: aiResult.starters,
+          source: "ai",
+          canRefineWithAi: false,
+          cacheKey,
+          modelId: aiResult.modelId,
+        };
+      }
+
+      return {
+        starters: contextual,
+        source: "contextual",
+        canRefineWithAi: false,
+        cacheKey,
+        modelId: null,
+      };
+    } catch {
+      return emptyFallback();
+    }
+  };
+
+  server.handle(
+    starterSuggestionsRpc,
+    async ({ agentId, workspaceId, projectId, locale, target, mode, forceRefresh }, { paseo }) =>
+      resolveStarterSuggestionsForAgent({
+        agentId,
+        workspaceId,
+        projectId,
+        locale,
+        target,
+        mode,
+        forceRefresh,
+        paseo,
+      }),
   );
+
+  // Automatically pre-generate next prompt suggestions in the background right when a main chat turn finishes.
+  // Shares `inFlightAiStarters` and `aiStarterCache` with `starterSuggestionsRpc`, so the native Chat footer
+  // awaits the exact same in-flight run (zero duplicate LLM calls) or gets an instant cache hit.
+  server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+    const prefs = await readSettings();
+    const starterModelMode = prefs.starterModelMode ?? "smart";
+    if (
+      !shouldAutoGenerateMainNextPrompts({
+        enabled: prefs.showMainChatNextPrompts,
+        starterModelMode,
+        outcomeKind: outcome.kind,
+        agent,
+        ephemeralTitle: STARTER_WORKSPACE_TITLE,
+      })
+    ) {
+      return;
+    }
+
+    void resolveStarterSuggestionsForAgent({
+      agentId: agent.id,
+      workspaceId: agent.workspaceId ?? undefined,
+      locale: "en",
+      target: "main_chat",
+      mode: "ai",
+      forceRefresh: false,
+      paseo,
+    }).catch(() => {});
+  });
 
   server.addHook("workspace.archive.after", async ({ workspace }, { paseo }) => {
     const archivedIds = await store.archiveWorkspace(workspace.id);

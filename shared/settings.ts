@@ -24,6 +24,7 @@ export const sidechatSettingsSchema = z.object({
   readOnlyGuard: z.boolean().default(true),
   skipExternalMcp: z.boolean().default(false),
   showComposerPill: z.boolean().default(true),
+  showMainChatNextPrompts: z.boolean().default(true),
   starterModelMode: starterModelModeSchema.default("smart"),
 });
 
@@ -37,13 +38,14 @@ export const DEFAULT_SIDECHAT_SETTINGS: SidechatSettingsValues = {
   readOnlyGuard: true,
   skipExternalMcp: false,
   showComposerPill: true,
+  showMainChatNextPrompts: true,
   starterModelMode: "smart",
 };
 
 export const sidechatSettings = defineSettings({
   id: "preferences",
   scope: "host",
-  version: 4,
+  version: 5,
   schema: sidechatSettingsSchema,
   migrate(raw, fromVersion) {
     const prev = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
@@ -75,6 +77,8 @@ export const sidechatSettings = defineSettings({
         typeof prev.skipExternalMcp === "boolean" ? prev.skipExternalMcp : false,
       showComposerPill:
         typeof prev.showComposerPill === "boolean" ? prev.showComposerPill : true,
+      showMainChatNextPrompts:
+        typeof prev.showMainChatNextPrompts === "boolean" ? prev.showMainChatNextPrompts : true,
       starterModelMode: parsedStarterMode.success ? parsedStarterMode.data : "smart",
     };
   },

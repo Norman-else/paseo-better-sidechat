@@ -1,15 +1,21 @@
+import type { PluginCleanup } from "@getpaseo/plugin";
 import type {
   PluginButtonRegistration,
   PluginClientContext,
   PluginText,
   PluginWorkspaceCommandContext,
 } from "@getpaseo/plugin/client";
+import type { ComponentType } from "react";
 import { setHostPluginClientCapabilities } from "./client/external-timeline-plugins";
 import {
   enqueueSidechatHandoff,
   subscribeComposerPillPreference,
 } from "./client/handoff";
 import { messages } from "./client/messages";
+import {
+  NativeChatSuggestionsFooter,
+  type NativeChatFooterItemProps,
+} from "./client/native-chat-suggestions";
 import { SidechatSettingsScreen } from "./client/settings-screen";
 import {
   SidechatAgentPanel,
@@ -64,6 +70,20 @@ export default function contribute(client: PluginClientContext) {
     icon: "MessagesSquare",
     Component: SidechatSettingsScreen,
   });
+
+  // Register native Chat Footer "Next Suggest Prompts" on Paseo hosts supporting `addChatFooterItem` (>= 0.21).
+  const chatFooterCapableClient = client as PluginClientContext & {
+    addChatFooterItem?: (contribution: {
+      id: string;
+      Component: ComponentType<NativeChatFooterItemProps>;
+    }) => PluginCleanup;
+  };
+  if (typeof chatFooterCapableClient.addChatFooterItem === "function") {
+    chatFooterCapableClient.addChatFooterItem({
+      id: "next-suggest-prompts",
+      Component: NativeChatSuggestionsFooter,
+    });
+  }
 
   client.addCommandCenterItem({
     id: "open-sidechat",

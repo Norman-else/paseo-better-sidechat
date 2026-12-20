@@ -21,7 +21,10 @@ import {
   type SidechatSettingsValues,
   type StarterModelMode,
 } from "../shared/settings";
-import { notifyComposerPillPreference } from "./handoff";
+import {
+  notifyComposerPillPreference,
+  notifyMainChatNextPromptsPreference,
+} from "./handoff";
 import { useMessages } from "./messages";
 import { stableScrollbarStyle, useHostAppearance } from "./web";
 
@@ -45,8 +48,12 @@ export function SidechatSettingsScreen({ theme }: PluginSurfaceProps) {
     if (!revision) return;
     const next = { ...values, ...patch };
     void settings.save(next, revision).then((saved) => {
-      if (saved && patch.showComposerPill !== undefined) {
+      if (!saved) return;
+      if (patch.showComposerPill !== undefined) {
         notifyComposerPillPreference(patch.showComposerPill);
+      }
+      if (patch.showMainChatNextPrompts !== undefined) {
+        notifyMainChatNextPromptsPreference(patch.showMainChatNextPrompts);
       }
     });
   };
@@ -221,6 +228,14 @@ export function SidechatSettingsScreen({ theme }: PluginSurfaceProps) {
             onValueChange={(showComposerPill) => update({ showComposerPill })}
           />
 
+          <SettingsSwitch
+            label={t("settingMainChatNextPromptsLabel")}
+            hint={t("settingMainChatNextPromptsHint")}
+            value={values.showMainChatNextPrompts}
+            disabled={disabled}
+            onValueChange={(showMainChatNextPrompts) => update({ showMainChatNextPrompts })}
+          />
+
           <SettingsSelect<StarterModelMode>
             label={t("settingStarterModelLabel")}
             hint={t("settingStarterModelHint")}
@@ -242,7 +257,12 @@ export function SidechatSettingsScreen({ theme }: PluginSurfaceProps) {
             disabled={disabled}
             onPress={() => {
               void settings.reset().then((ok) => {
-                if (ok) notifyComposerPillPreference(DEFAULT_SIDECHAT_SETTINGS.showComposerPill);
+                if (ok) {
+                  notifyComposerPillPreference(DEFAULT_SIDECHAT_SETTINGS.showComposerPill);
+                  notifyMainChatNextPromptsPreference(
+                    DEFAULT_SIDECHAT_SETTINGS.showMainChatNextPrompts,
+                  );
+                }
               });
             }}
           />

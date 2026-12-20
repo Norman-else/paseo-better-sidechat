@@ -43,6 +43,12 @@ export const en = {
   suggestedFollowUpsTitle: "Follow-ups from main chat",
   generatingStarters: "Tailoring follow-ups…",
   refreshStarters: "Refresh follow-up suggestions",
+  mainNextPromptsTitle: "Suggested next prompts",
+  mainNextPromptsGenerating: "Generating next prompts…",
+  mainNextPromptsRefresh: "Regenerate next prompts",
+  mainNextPromptsDismiss: "Hide suggestions for this turn",
+  mainNextPromptFillHint: "Click to insert into the main chat input",
+  mainNextPromptFillUnavailable: "Main chat input is currently unavailable",
 
   // Context & Selection
   mainContextAuto: "Main context · Auto",
@@ -211,9 +217,12 @@ export const en = {
     "Off by default so Sidechat shares all MCP tools (Slack, Jira, DBs, etc.) with your main session; turn on only if slow MCP servers delay startup",
   settingComposerPillLabel: "Show Sidechat button in main composer",
   settingComposerPillHint: "Adds a one-click Sidechat pill to active main sessions",
+  settingMainChatNextPromptsLabel: "Show next prompt suggestions in native chat",
+  settingMainChatNextPromptsHint:
+    "Automatically generates contextual next-step prompts after each main chat reply; click to fill the input",
   settingStarterModelLabel: "Follow-up suggestions model",
   settingStarterModelHint:
-    "Choose which model analyzes the main chat to generate the 4 suggested follow-up prompts on New thread",
+    "Choose which model generates suggested prompts for Sidechat and native main chat",
   starterModelSmart: "Balanced (Sonnet / Main model · recommended)",
   starterModelInherit: "Inherit main session model",
   starterModelFast: "Fastest (Haiku / Mini / Flash)",
@@ -264,6 +273,12 @@ export const zh: LocaleTable = {
   suggestedFollowUpsTitle: "基于主会话的追问建议",
   generatingStarters: "正在结合主会话生成追问…",
   refreshStarters: "重新生成追问建议",
+  mainNextPromptsTitle: "下一步建议",
+  mainNextPromptsGenerating: "正在生成下一步建议…",
+  mainNextPromptsRefresh: "重新生成下一步建议",
+  mainNextPromptsDismiss: "隐藏本轮建议",
+  mainNextPromptFillHint: "点击填入主会话输入框",
+  mainNextPromptFillUnavailable: "当前无法定位主会话输入框",
 
   // Context & Selection
   mainContextAuto: "主会话上下文 · 首轮自动",
@@ -426,9 +441,12 @@ export const zh: LocaleTable = {
   settingFastStartupHint: "默认关闭，完整保留与主会话一致的全部 MCP 工具（如 Slack、Jira、数据库等）与 Skills；仅在外部 MCP 过慢时按需开启",
   settingComposerPillLabel: "在主输入框显示「侧边聊天」快捷按钮",
   settingComposerPillHint: "在活跃的主会话底部输入栏显示一键打开侧边聊天入口",
-  settingStarterModelLabel: "追问提示生成模型策略",
+  settingMainChatNextPromptsLabel: "在原生聊天显示「下一步建议」",
+  settingMainChatNextPromptsHint:
+    "每轮主对话回复结束后自动在聊天底部生成下一步建议，点击先填入输入框",
+  settingStarterModelLabel: "追问与下一步建议模型策略",
   settingStarterModelHint:
-    "决定在「新建对话」时使用哪类模型分析主会话最新消息并生成 4 条追问建议",
+    "决定使用哪类模型分析主会话最新消息，用于生成侧边追问与原生聊天「下一步建议」",
   starterModelSmart: "均衡准确（优先 Sonnet / 主模型 · 推荐）",
   starterModelInherit: "完全继承当前主会话模型",
   starterModelFast: "极速轻量（Haiku / Mini / Flash）",

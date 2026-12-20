@@ -78,3 +78,20 @@ export function subscribeComposerPillPreference(
     pillPrefListeners.delete(listener);
   };
 }
+
+const mainChatNextPromptsListeners = new Set<(enabled: boolean) => void>();
+
+export function notifyMainChatNextPromptsPreference(enabled: boolean): void {
+  for (const listener of mainChatNextPromptsListeners) {
+    listener(enabled);
+  }
+}
+
+export function subscribeMainChatNextPromptsPreference(
+  listener: (enabled: boolean) => void,
+): () => void {
+  mainChatNextPromptsListeners.add(listener);
+  return () => {
+    mainChatNextPromptsListeners.delete(listener);
+  };
+}
