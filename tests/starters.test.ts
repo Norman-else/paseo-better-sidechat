@@ -614,10 +614,21 @@ test("buildContextualMainNextPrompts and buildAiMainNextPromptsPrompt speak dire
   assert.ok(aiPrompt.includes('priority="HIGHEST"'));
 });
 
-test("sidechatSettings v5 migration defaults showMainChatNextPrompts to true and preserves explicit false", () => {
-  const migratedDefault = sidechatSettings.migrate?.({ showComposerPill: true }, 4);
-  assert.equal((migratedDefault as { showMainChatNextPrompts?: boolean })?.showMainChatNextPrompts, true);
+test("sidechatSettings v6 migration defaults showMainChatNextPrompts=true and mainChatNextPromptAction=send", () => {
+  const migratedDefault = sidechatSettings.migrate?.({ showComposerPill: true }, 4) as {
+    showMainChatNextPrompts?: boolean;
+    mainChatNextPromptAction?: string;
+  };
+  assert.equal(migratedDefault?.showMainChatNextPrompts, true);
+  assert.equal(migratedDefault?.mainChatNextPromptAction, "send");
 
-  const migratedFalse = sidechatSettings.migrate?.({ showMainChatNextPrompts: false }, 4);
-  assert.equal((migratedFalse as { showMainChatNextPrompts?: boolean })?.showMainChatNextPrompts, false);
+  const migratedExplicit = sidechatSettings.migrate?.(
+    { showMainChatNextPrompts: false, mainChatNextPromptAction: "fill" },
+    5,
+  ) as {
+    showMainChatNextPrompts?: boolean;
+    mainChatNextPromptAction?: string;
+  };
+  assert.equal(migratedExplicit?.showMainChatNextPrompts, false);
+  assert.equal(migratedExplicit?.mainChatNextPromptAction, "fill");
 });

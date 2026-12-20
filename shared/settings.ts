@@ -16,6 +16,9 @@ export type DefaultPermissionMode = z.infer<typeof defaultPermissionModeSchema>;
 export const starterModelModeSchema = z.enum(["smart", "inherit", "fast", "off"]);
 export type StarterModelMode = z.infer<typeof starterModelModeSchema>;
 
+export const mainChatNextPromptActionSchema = z.enum(["send", "fill"]);
+export type MainChatNextPromptAction = z.infer<typeof mainChatNextPromptActionSchema>;
+
 export const sidechatSettingsSchema = z.object({
   defaultContextMode: contextModeSchema.default("first_turn"),
   contextTurns: z.number().int().min(1).max(30).default(6),
@@ -25,6 +28,7 @@ export const sidechatSettingsSchema = z.object({
   skipExternalMcp: z.boolean().default(false),
   showComposerPill: z.boolean().default(true),
   showMainChatNextPrompts: z.boolean().default(true),
+  mainChatNextPromptAction: mainChatNextPromptActionSchema.default("send"),
   starterModelMode: starterModelModeSchema.default("smart"),
 });
 
@@ -39,13 +43,14 @@ export const DEFAULT_SIDECHAT_SETTINGS: SidechatSettingsValues = {
   skipExternalMcp: false,
   showComposerPill: true,
   showMainChatNextPrompts: true,
+  mainChatNextPromptAction: "send",
   starterModelMode: "smart",
 };
 
 export const sidechatSettings = defineSettings({
   id: "preferences",
   scope: "host",
-  version: 5,
+  version: 6,
   schema: sidechatSettingsSchema,
   migrate(raw, fromVersion) {
     const prev = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
@@ -65,6 +70,9 @@ export const sidechatSettings = defineSettings({
           : "inherit";
 
     const parsedStarterMode = starterModelModeSchema.safeParse(prev.starterModelMode);
+    const parsedNextPromptAction = mainChatNextPromptActionSchema.safeParse(
+      prev.mainChatNextPromptAction,
+    );
 
     return {
       defaultContextMode: prev.defaultContextMode ?? "first_turn",
@@ -79,6 +87,9 @@ export const sidechatSettings = defineSettings({
         typeof prev.showComposerPill === "boolean" ? prev.showComposerPill : true,
       showMainChatNextPrompts:
         typeof prev.showMainChatNextPrompts === "boolean" ? prev.showMainChatNextPrompts : true,
+      mainChatNextPromptAction: parsedNextPromptAction.success
+        ? parsedNextPromptAction.data
+        : "send",
       starterModelMode: parsedStarterMode.success ? parsedStarterMode.data : "smart",
     };
   },

@@ -17,12 +17,14 @@ import {
   type ContextMode,
   DEFAULT_SIDECHAT_SETTINGS,
   type DefaultPermissionMode,
+  type MainChatNextPromptAction,
   sidechatSettings,
   type SidechatSettingsValues,
   type StarterModelMode,
 } from "../shared/settings";
 import {
   notifyComposerPillPreference,
+  notifyMainChatNextPromptActionPreference,
   notifyMainChatNextPromptsPreference,
 } from "./handoff";
 import { useMessages } from "./messages";
@@ -54,6 +56,9 @@ export function SidechatSettingsScreen({ theme }: PluginSurfaceProps) {
       }
       if (patch.showMainChatNextPrompts !== undefined) {
         notifyMainChatNextPromptsPreference(patch.showMainChatNextPrompts);
+      }
+      if (patch.mainChatNextPromptAction !== undefined) {
+        notifyMainChatNextPromptActionPreference(patch.mainChatNextPromptAction);
       }
     });
   };
@@ -236,6 +241,18 @@ export function SidechatSettingsScreen({ theme }: PluginSurfaceProps) {
             onValueChange={(showMainChatNextPrompts) => update({ showMainChatNextPrompts })}
           />
 
+          <SettingsSelect<MainChatNextPromptAction>
+            label={t("settingMainChatNextPromptActionLabel")}
+            hint={t("settingMainChatNextPromptActionHint")}
+            value={values.mainChatNextPromptAction}
+            disabled={disabled || !values.showMainChatNextPrompts}
+            options={[
+              { label: t("mainChatNextPromptActionSend"), value: "send" },
+              { label: t("mainChatNextPromptActionFill"), value: "fill" },
+            ]}
+            onValueChange={(mainChatNextPromptAction) => update({ mainChatNextPromptAction })}
+          />
+
           <SettingsSelect<StarterModelMode>
             label={t("settingStarterModelLabel")}
             hint={t("settingStarterModelHint")}
@@ -261,6 +278,9 @@ export function SidechatSettingsScreen({ theme }: PluginSurfaceProps) {
                   notifyComposerPillPreference(DEFAULT_SIDECHAT_SETTINGS.showComposerPill);
                   notifyMainChatNextPromptsPreference(
                     DEFAULT_SIDECHAT_SETTINGS.showMainChatNextPrompts,
+                  );
+                  notifyMainChatNextPromptActionPreference(
+                    DEFAULT_SIDECHAT_SETTINGS.mainChatNextPromptAction,
                   );
                 }
               });

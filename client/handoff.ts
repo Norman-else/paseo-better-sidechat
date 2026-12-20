@@ -1,3 +1,5 @@
+import type { MainChatNextPromptAction } from "../shared/settings";
+
 export type SidechatHandoffIntent =
   | { kind: "prompt"; id: string; text: string; createdAt: number }
   | { kind: "new_thread"; id: string; createdAt: number };
@@ -93,5 +95,22 @@ export function subscribeMainChatNextPromptsPreference(
   mainChatNextPromptsListeners.add(listener);
   return () => {
     mainChatNextPromptsListeners.delete(listener);
+  };
+}
+
+const mainChatNextPromptActionListeners = new Set<(action: MainChatNextPromptAction) => void>();
+
+export function notifyMainChatNextPromptActionPreference(action: MainChatNextPromptAction): void {
+  for (const listener of mainChatNextPromptActionListeners) {
+    listener(action);
+  }
+}
+
+export function subscribeMainChatNextPromptActionPreference(
+  listener: (action: MainChatNextPromptAction) => void,
+): () => void {
+  mainChatNextPromptActionListeners.add(listener);
+  return () => {
+    mainChatNextPromptActionListeners.delete(listener);
   };
 }

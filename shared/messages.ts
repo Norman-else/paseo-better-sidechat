@@ -49,6 +49,10 @@ export const en = {
   mainNextPromptsDismiss: "Hide suggestions for this turn",
   mainNextPromptFillHint: "Click to insert into the main chat input",
   mainNextPromptFillUnavailable: "Main chat input is currently unavailable",
+  mainNextPromptSendHint: "Click to send directly to the main chat",
+  mainNextPromptSendFailed: "Failed to send prompt to main chat",
+  mainNextPromptFillAction: "Insert into input instead",
+  mainNextPromptSendAction: "Send directly",
 
   // Context & Selection
   mainContextAuto: "Main context · Auto",
@@ -219,7 +223,12 @@ export const en = {
   settingComposerPillHint: "Adds a one-click Sidechat pill to active main sessions",
   settingMainChatNextPromptsLabel: "Show next prompt suggestions in native chat",
   settingMainChatNextPromptsHint:
-    "Automatically generates contextual next-step prompts after each main chat reply; click to fill the input",
+    "Automatically generates contextual next-step prompts below each main chat reply",
+  settingMainChatNextPromptActionLabel: "Next prompt click behavior",
+  settingMainChatNextPromptActionHint:
+    "Choose what clicking a suggestion does; the trailing icon always performs the alternate action",
+  mainChatNextPromptActionSend: "Send immediately",
+  mainChatNextPromptActionFill: "Fill input first",
   settingStarterModelLabel: "Follow-up suggestions model",
   settingStarterModelHint:
     "Choose which model generates suggested prompts for Sidechat and native main chat",
@@ -279,6 +288,10 @@ export const zh: LocaleTable = {
   mainNextPromptsDismiss: "隐藏本轮建议",
   mainNextPromptFillHint: "点击填入主会话输入框",
   mainNextPromptFillUnavailable: "当前无法定位主会话输入框",
+  mainNextPromptSendHint: "点击直接发送给主会话",
+  mainNextPromptSendFailed: "发送到主会话失败",
+  mainNextPromptFillAction: "填入输入框（不立即发送）",
+  mainNextPromptSendAction: "直接发送",
 
   // Context & Selection
   mainContextAuto: "主会话上下文 · 首轮自动",
@@ -443,7 +456,12 @@ export const zh: LocaleTable = {
   settingComposerPillHint: "在活跃的主会话底部输入栏显示一键打开侧边聊天入口",
   settingMainChatNextPromptsLabel: "在原生聊天显示「下一步建议」",
   settingMainChatNextPromptsHint:
-    "每轮主对话回复结束后自动在聊天底部生成下一步建议，点击先填入输入框",
+    "每轮主对话回复结束后自动在聊天底部生成下一步建议",
+  settingMainChatNextPromptActionLabel: "点击「下一步建议」时的行为",
+  settingMainChatNextPromptActionHint:
+    "决定点击建议项时直接发送还是先填入输入框，右侧小图标始终支持执行另一动作",
+  mainChatNextPromptActionSend: "直接发送（推荐）",
+  mainChatNextPromptActionFill: "先填入输入框",
   settingStarterModelLabel: "追问与下一步建议模型策略",
   settingStarterModelHint:
     "决定使用哪类模型分析主会话最新消息，用于生成侧边追问与原生聊天「下一步建议」",

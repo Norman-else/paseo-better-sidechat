@@ -2,6 +2,7 @@ import type { PluginHostProps, PluginOpenScreenInput } from "@getpaseo/plugin/cl
 import {
   useAgent,
   useComposers,
+  usePaseo,
   useRpc,
   useSettings,
   useWorkspace,
@@ -12,9 +13,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { deriveSidechatPalette } from "../shared/appearance";
 import { starterSuggestionsRpc } from "../shared/contracts";
-import { DEFAULT_SIDECHAT_SETTINGS, sidechatSettings } from "../shared/settings";
+import {
+  DEFAULT_SIDECHAT_SETTINGS,
+  sidechatSettings,
+  type MainChatNextPromptAction,
+} from "../shared/settings";
 import type { StarterPromptItem } from "../shared/starters";
-import { subscribeMainChatNextPromptsPreference } from "./handoff";
+import {
+  subscribeMainChatNextPromptActionPreference,
+  subscribeMainChatNextPromptsPreference,
+} from "./handoff";
 import { useMessages } from "./messages";
 import { Spinner } from "./spinner";
 import { pointerCursorStyle, useHostAppearance } from "./web";
@@ -30,8 +38,8 @@ export interface NativeChatFooterItemProps extends PluginHostProps {
  *
  * - Automatically pre-generated when each main turn completes (backed by `agent.turn.after`
  *   on the server, sharing the same in-flight promise & cache so switching tabs never re-runs).
- * - Clicking a suggestion fills the native composer and focuses the cursor at the end so the
- *   user can send immediately or tweak first.
+ * - Clicking the row performs the user's configured default action (`send` immediately or `fill`
+ *   into the composer), while the trailing icon button performs the opposite action.
  * - Hidden while the agent is running, waiting on permissions, on empty chats, or when disabled
  *   in Better Sidechat Settings.
  */
@@ -46,26 +54,50 @@ export function NativeChatSuggestionsFooter({
   const appearance = useHostAppearance();
   const { t, locale } = useMessages();
   const toast = useToast();
+  const paseo = usePaseo();
 
   const settingsState = useSettings(sidechatSettings);
   const [liveEnabledOverride, setLiveEnabledOverride] = useState<boolean | null>(null);
+  const [liveActionOverride, setLiveActionOverride] = useState<MainChatNextPromptAction | null>(
+    null,
+  );
 
   useEffect(() => {
-    return subscribeMainChatNextPromptsPreference((enabled) => {
+    const unsubEnabled = subscribeMainChatNextPromptsPreference((enabled) => {
       setLiveEnabledOverride(enabled);
     });
+    const unsubAction = subscribeMainChatNextPromptActionPreference((action) => {
+      setLiveActionOverride(action);
+    });
+    return () => {
+      unsubEnabled();
+      unsubAction();
+    };
   }, []);
 
+  const readyEnabled =
+    settingsState.status === "ready" ? settingsState.values.showMainChatNextPrompts : null;
+  const readyAction =
+    settingsState.status === "ready" ? settingsState.values.mainChatNextPromptAction : null;
+
   useEffect(() => {
-    if (settingsState.status === "ready") {
+    if (readyEnabled !== null) {
       setLiveEnabledOverride(null);
     }
-  }, [settingsState.status, settingsState.status === "ready" ? settingsState.values.showMainChatNextPrompts : null]);
+  }, [readyEnabled]);
+
+  useEffect(() => {
+    if (readyAction !== null) {
+      setLiveActionOverride(null);
+    }
+  }, [readyAction]);
 
   const prefs =
     settingsState.status === "ready" ? settingsState.values : DEFAULT_SIDECHAT_SETTINGS;
   const featureEnabled =
     liveEnabledOverride !== null ? liveEnabledOverride : prefs.showMainChatNextPrompts;
+  const clickAction: MainChatNextPromptAction =
+    liveActionOverride !== null ? liveActionOverride : prefs.mainChatNextPromptAction;
 
   const agent = useAgent(agentId);
   const workspace = useWorkspace(agent?.workspaceId ?? "");
@@ -77,6 +109,7 @@ export function NativeChatSuggestionsFooter({
   const [turnSettleEpoch, setTurnSettleEpoch] = useState(0);
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
   const [filledItemId, setFilledItemId] = useState<string | null>(null);
+  const [sendingItemId, setSendingItemId] = useState<string | null>(null);
   const [manualOverride, setManualOverride] = useState<{
     agentId: string;
     cacheKey: string | null;
@@ -87,6 +120,7 @@ export function NativeChatSuggestionsFooter({
   useEffect(() => {
     setDismissedKey(null);
     setFilledItemId(null);
+    setSendingItemId(null);
     setManualOverride(null);
     prevStatusRef.current = agent?.status;
   }, [agentId]);
@@ -97,7 +131,10 @@ export function NativeChatSuggestionsFooter({
       setTurnSettleEpoch((n) => n + 1);
       setDismissedKey(null);
       setFilledItemId(null);
+      setSendingItemId(null);
       setManualOverride(null);
+    } else if (nextStatus === "running") {
+      setSendingItemId(null);
     }
     prevStatusRef.current = nextStatus;
   }, [agent?.status]);
@@ -142,7 +179,7 @@ export function NativeChatSuggestionsFooter({
   const activeCacheKey = suggestionsQuery.data?.cacheKey ?? null;
 
   const handleRefresh = useCallback(async () => {
-    if (!isEligibleMainAgent || refreshing) return;
+    if (!isEligibleMainAgent || refreshing || sendingItemId) return;
     setRefreshing(true);
     setFilledItemId(null);
     try {
@@ -170,6 +207,7 @@ export function NativeChatSuggestionsFooter({
   }, [
     isEligibleMainAgent,
     refreshing,
+    sendingItemId,
     callStarterSuggestions,
     agentId,
     agent?.workspaceId,
@@ -181,6 +219,7 @@ export function NativeChatSuggestionsFooter({
 
   const handleFillComposer = useCallback(
     (item: StarterPromptItem) => {
+      if (sendingItemId) return;
       if (!mainComposer) {
         toast.error(t("mainNextPromptFillUnavailable"));
         return;
@@ -193,7 +232,23 @@ export function NativeChatSuggestionsFooter({
         })
         .catch(() => {});
     },
-    [mainComposer, t, toast],
+    [mainComposer, sendingItemId, t, toast],
+  );
+
+  const handleSendPrompt = useCallback(
+    async (item: StarterPromptItem) => {
+      if (sendingItemId) return;
+      setSendingItemId(item.id);
+      try {
+        await paseo.agents.ref(agentId).send(item.prompt);
+      } catch (error) {
+        setSendingItemId(null);
+        toast.error(
+          error instanceof Error ? error.message : t("mainNextPromptSendFailed"),
+        );
+      }
+    },
+    [agentId, paseo, sendingItemId, t, toast],
   );
 
   const items = useMemo<StarterPromptItem[]>(() => {
@@ -239,6 +294,7 @@ export function NativeChatSuggestionsFooter({
   const compact = layout.compact;
   const labelFontSize = Math.max(11, appearance.uiBaseFontSize - 1);
   const itemFontSize = Math.max(12, appearance.uiBaseFontSize);
+  const defaultSends = clickAction === "send";
 
   return (
     <View
@@ -281,7 +337,7 @@ export function NativeChatSuggestionsFooter({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("mainNextPromptsRefresh")}
-            disabled={showLoadingSkeleton}
+            disabled={showLoadingSkeleton || Boolean(sendingItemId)}
             onPress={() => {
               void handleRefresh();
             }}
@@ -292,7 +348,7 @@ export function NativeChatSuggestionsFooter({
                 borderRadius: 6,
                 alignItems: "center",
                 justifyContent: "center",
-                opacity: showLoadingSkeleton ? 0.45 : 1,
+                opacity: showLoadingSkeleton || Boolean(sendingItemId) ? 0.45 : 1,
                 backgroundColor: pressed || hovered ? colors.surface2 : "transparent",
               },
               pointerCursorStyle,
@@ -304,6 +360,7 @@ export function NativeChatSuggestionsFooter({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("mainNextPromptsDismiss")}
+            disabled={Boolean(sendingItemId)}
             onPress={() => setDismissedKey(settledStamp)}
             style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
               {
@@ -312,6 +369,7 @@ export function NativeChatSuggestionsFooter({
                 borderRadius: 6,
                 alignItems: "center",
                 justifyContent: "center",
+                opacity: sendingItemId ? 0.45 : 1,
                 backgroundColor: pressed || hovered ? colors.surface2 : "transparent",
               },
               pointerCursorStyle,
@@ -322,7 +380,7 @@ export function NativeChatSuggestionsFooter({
         </View>
       </View>
 
-      {/* Suggestion Items (steady-height skeleton while generating, clickable rows once ready) */}
+      {/* Suggestion Items (steady-height skeleton while generating, split primary + secondary buttons once ready) */}
       <View style={{ gap: 6 }}>
         {showLoadingSkeleton
           ? [0, 1, 2].map((idx) => (
@@ -362,52 +420,141 @@ export function NativeChatSuggestionsFooter({
             ))
           : items.map((item) => {
               const isFilled = filledItemId === item.id;
+              const isSendingThis = sendingItemId === item.id;
+              const rowDisabled = Boolean(sendingItemId);
+
               return (
-                <Pressable
+                <View
                   key={item.id}
-                  accessibilityRole="button"
-                  accessibilityLabel={item.title}
-                  accessibilityHint={t("mainNextPromptFillHint")}
-                  onPress={() => handleFillComposer(item)}
-                  style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                    {
-                      minHeight: compact ? 40 : 34,
-                      paddingHorizontal: 11,
-                      paddingVertical: 7,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: isFilled
-                        ? palette.accentSoftBorder
-                        : hovered
-                          ? palette.borderAccent
-                          : colors.border,
-                      backgroundColor: pressed || hovered ? colors.surface2 : colors.surface1,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 8,
-                    },
-                    pointerCursorStyle,
-                  ]}
+                  style={{
+                    minHeight: compact ? 40 : 34,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor:
+                      isFilled || isSendingThis ? palette.accentSoftBorder : colors.border,
+                    backgroundColor: colors.surface1,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    overflow: "hidden",
+                    opacity: rowDisabled && !isSendingThis ? 0.55 : 1,
+                  }}
                 >
-                  <Icon name={item.icon} size={13} color={colors.accent} />
-                  <Text
-                    numberOfLines={2}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      fontSize: itemFontSize,
-                      lineHeight: Math.round(itemFontSize * 1.38),
-                      color: colors.foreground,
+                  {/* Primary action area (click row to Send or Fill per setting) */}
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={item.title}
+                    accessibilityHint={
+                      defaultSends ? t("mainNextPromptSendHint") : t("mainNextPromptFillHint")
+                    }
+                    disabled={rowDisabled}
+                    onPress={() => {
+                      if (defaultSends) {
+                        void handleSendPrompt(item);
+                      } else {
+                        handleFillComposer(item);
+                      }
                     }}
+                    style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+                      {
+                        flex: 1,
+                        minWidth: 0,
+                        minHeight: compact ? 38 : 32,
+                        paddingLeft: 11,
+                        paddingRight: 8,
+                        paddingVertical: 7,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 8,
+                        backgroundColor: pressed || hovered ? colors.surface2 : "transparent",
+                      },
+                      !rowDisabled ? pointerCursorStyle : undefined,
+                    ]}
                   >
-                    {item.title}
-                  </Text>
-                  <Icon
-                    name={isFilled ? "Check" : "CornerDownLeft"}
-                    size={12}
-                    color={isFilled ? colors.accent : colors.foregroundMuted}
+                    {isSendingThis ? (
+                      <Spinner size={13} color={colors.accent} label={item.title} />
+                    ) : (
+                      <Icon name={item.icon} size={13} color={colors.accent} />
+                    )}
+                    <Text
+                      numberOfLines={2}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        fontSize: itemFontSize,
+                        lineHeight: Math.round(itemFontSize * 1.38),
+                        color: colors.foreground,
+                      }}
+                    >
+                      {item.title}
+                    </Text>
+                    <Icon
+                      name={
+                        defaultSends
+                          ? "ArrowUpRight"
+                          : isFilled
+                            ? "Check"
+                            : "CornerDownLeft"
+                      }
+                      size={12}
+                      color={
+                        !defaultSends && isFilled ? colors.accent : colors.foregroundMuted
+                      }
+                    />
+                  </Pressable>
+
+                  {/* Trailing secondary icon button (performs opposite action: Fill when default is Send, or Send when default is Fill) */}
+                  <View
+                    style={{
+                      width: 1,
+                      alignSelf: "stretch",
+                      marginVertical: 6,
+                      backgroundColor: colors.border,
+                    }}
                   />
-                </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      defaultSends
+                        ? t("mainNextPromptFillAction")
+                        : t("mainNextPromptSendAction")
+                    }
+                    accessibilityHint={
+                      defaultSends ? t("mainNextPromptFillHint") : t("mainNextPromptSendHint")
+                    }
+                    disabled={rowDisabled}
+                    onPress={() => {
+                      if (defaultSends) {
+                        handleFillComposer(item);
+                      } else {
+                        void handleSendPrompt(item);
+                      }
+                    }}
+                    style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+                      {
+                        width: compact ? 38 : 32,
+                        alignSelf: "stretch",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        backgroundColor: pressed || hovered ? colors.surface2 : "transparent",
+                      },
+                      !rowDisabled ? pointerCursorStyle : undefined,
+                    ]}
+                  >
+                    <Icon
+                      name={
+                        defaultSends
+                          ? isFilled
+                            ? "Check"
+                            : "Pencil"
+                          : "ArrowUp"
+                      }
+                      size={12}
+                      color={
+                        defaultSends && isFilled ? colors.accent : colors.foregroundMuted
+                      }
+                    />
+                  </Pressable>
+                </View>
               );
             })}
       </View>
