@@ -19,6 +19,9 @@ export type StarterModelMode = z.infer<typeof starterModelModeSchema>;
 export const mainChatNextPromptActionSchema = z.enum(["send", "fill"]);
 export type MainChatNextPromptAction = z.infer<typeof mainChatNextPromptActionSchema>;
 
+export const mainChatNextPromptStyleSchema = z.enum(["inline", "list", "both"]);
+export type MainChatNextPromptStyle = z.infer<typeof mainChatNextPromptStyleSchema>;
+
 export const sidechatSettingsSchema = z.object({
   defaultContextMode: contextModeSchema.default("first_turn"),
   contextTurns: z.number().int().min(1).max(30).default(6),
@@ -28,6 +31,7 @@ export const sidechatSettingsSchema = z.object({
   skipExternalMcp: z.boolean().default(false),
   showComposerPill: z.boolean().default(true),
   showMainChatNextPrompts: z.boolean().default(true),
+  mainChatNextPromptStyle: mainChatNextPromptStyleSchema.default("both"),
   mainChatNextPromptAction: mainChatNextPromptActionSchema.default("send"),
   starterModelMode: starterModelModeSchema.default("smart"),
 });
@@ -43,6 +47,7 @@ export const DEFAULT_SIDECHAT_SETTINGS: SidechatSettingsValues = {
   skipExternalMcp: false,
   showComposerPill: true,
   showMainChatNextPrompts: true,
+  mainChatNextPromptStyle: "both",
   mainChatNextPromptAction: "send",
   starterModelMode: "smart",
 };
@@ -50,7 +55,7 @@ export const DEFAULT_SIDECHAT_SETTINGS: SidechatSettingsValues = {
 export const sidechatSettings = defineSettings({
   id: "preferences",
   scope: "host",
-  version: 6,
+  version: 7,
   schema: sidechatSettingsSchema,
   migrate(raw, fromVersion) {
     const prev = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
@@ -70,6 +75,9 @@ export const sidechatSettings = defineSettings({
           : "inherit";
 
     const parsedStarterMode = starterModelModeSchema.safeParse(prev.starterModelMode);
+    const parsedNextPromptStyle = mainChatNextPromptStyleSchema.safeParse(
+      prev.mainChatNextPromptStyle,
+    );
     const parsedNextPromptAction = mainChatNextPromptActionSchema.safeParse(
       prev.mainChatNextPromptAction,
     );
@@ -87,6 +95,9 @@ export const sidechatSettings = defineSettings({
         typeof prev.showComposerPill === "boolean" ? prev.showComposerPill : true,
       showMainChatNextPrompts:
         typeof prev.showMainChatNextPrompts === "boolean" ? prev.showMainChatNextPrompts : true,
+      mainChatNextPromptStyle: parsedNextPromptStyle.success
+        ? parsedNextPromptStyle.data
+        : "both",
       mainChatNextPromptAction: parsedNextPromptAction.success
         ? parsedNextPromptAction.data
         : "send",

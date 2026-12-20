@@ -614,21 +614,29 @@ test("buildContextualMainNextPrompts and buildAiMainNextPromptsPrompt speak dire
   assert.ok(aiPrompt.includes('priority="HIGHEST"'));
 });
 
-test("sidechatSettings v6 migration defaults showMainChatNextPrompts=true and mainChatNextPromptAction=send", () => {
+test("sidechatSettings v7 migration defaults showMainChatNextPrompts=true, style=both, action=send", () => {
   const migratedDefault = sidechatSettings.migrate?.({ showComposerPill: true }, 4) as {
     showMainChatNextPrompts?: boolean;
+    mainChatNextPromptStyle?: string;
     mainChatNextPromptAction?: string;
   };
   assert.equal(migratedDefault?.showMainChatNextPrompts, true);
+  assert.equal(migratedDefault?.mainChatNextPromptStyle, "both");
   assert.equal(migratedDefault?.mainChatNextPromptAction, "send");
 
   const migratedExplicit = sidechatSettings.migrate?.(
-    { showMainChatNextPrompts: false, mainChatNextPromptAction: "fill" },
-    5,
+    {
+      showMainChatNextPrompts: false,
+      mainChatNextPromptStyle: "inline",
+      mainChatNextPromptAction: "fill",
+    },
+    6,
   ) as {
     showMainChatNextPrompts?: boolean;
+    mainChatNextPromptStyle?: string;
     mainChatNextPromptAction?: string;
   };
   assert.equal(migratedExplicit?.showMainChatNextPrompts, false);
+  assert.equal(migratedExplicit?.mainChatNextPromptStyle, "inline");
   assert.equal(migratedExplicit?.mainChatNextPromptAction, "fill");
 });

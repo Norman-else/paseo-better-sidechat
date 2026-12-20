@@ -8,6 +8,10 @@ import {
   type SendShortcutMode,
 } from "../shared/appearance";
 import { attachPasteImageListener } from "../shared/clipboard-images";
+import {
+  formatGhostPromptPreview,
+  resolveGhostTextKeyAction,
+} from "../shared/ghost-text";
 
 // Strictly isolated browser/Electron bridge so `tsconfig.json` stays pure `ES2023` (no DOM lib).
 type DomElement = {
@@ -15,6 +19,21 @@ type DomElement = {
   parentElement: DomElement | null;
   closest(selector: string): DomElement | null;
   dataset: Record<string, string | undefined>;
+  querySelector?(selector: string): DomElement | null;
+  setAttribute?(name: string, value: string): void;
+  removeAttribute?(name: string): void;
+  addEventListener?(type: string, listener: (event: DomEvent) => void, capture?: boolean): void;
+  removeEventListener?(type: string, listener: (event: DomEvent) => void, capture?: boolean): void;
+  appendChild?(child: DomElement): void;
+  removeChild?(child: DomElement): void;
+  remove?(): void;
+  style?: Record<string, string>;
+  textContent?: string | null;
+  value?: string;
+  offsetTop?: number;
+  offsetLeft?: number;
+  clientWidth?: number;
+  clientHeight?: number;
 };
 
 type DomEvent = {
@@ -60,14 +79,24 @@ type WebMirrorTextareaElement = {
 declare const document:
   | {
       documentElement: object;
+      head?: DomElement;
       body?: {
-        appendChild(el: WebFileInputElement | WebMirrorTextareaElement): void;
-        removeChild(el: WebFileInputElement | WebMirrorTextareaElement): void;
+        appendChild(el: WebFileInputElement | WebMirrorTextareaElement | DomElement): void;
+        removeChild(el: WebFileInputElement | WebMirrorTextareaElement | DomElement): void;
       };
+      getElementById?(id: string): DomElement | null;
       createElement(tag: "input"): WebFileInputElement;
       createElement(tag: "textarea"): WebMirrorTextareaElement;
+      createElement(tag: "div" | "span" | "style"): DomElement;
       createElement(tag: string): WebFileInputElement;
     }
+  | undefined;
+
+declare const ResizeObserver:
+  | (new (callback: () => void) => {
+      observe(target: object): void;
+      disconnect(): void;
+    })
   | undefined;
 
 type WebBlobFile = {
@@ -632,4 +661,378 @@ export function evaluateCommonJsFactoryBundle(
     throw new Error(`Plugin ${pluginId} client bundle is not executable`);
   }
   return factory as (requireFn: (specifier: string) => unknown) => unknown;
+}
+
+const GHOST_STYLE_ELEMENT_ID = "paseo-better-sidechat-ghost-style";
+const GHOST_ACTIVE_ATTR = "data-better-sidechat-ghost";
+
+function ensureGhostPlaceholderStyle(): void {
+  if (typeof document === "undefined" || !document.head) return;
+  if (document.getElementById?.(GHOST_STYLE_ELEMENT_ID)) return;
+  const styleEl = document.createElement("style");
+  styleEl.setAttribute?.("id", GHOST_STYLE_ELEMENT_ID);
+  styleEl.textContent = `textarea[${GHOST_ACTIVE_ATTR}="1"]::placeholder { color: transparent !important; opacity: 0 !important; }`;
+  document.head.appendChild?.(styleEl);
+}
+
+function unwrapWebDomElement(target: unknown): DomElement | null {
+  if (!target || typeof target !== "object") return null;
+  const maybeNode = target as DomElement & { getNativeRef?: () => unknown };
+  if (typeof maybeNode.nodeType === "number" && maybeNode.nodeType === 1) {
+    return maybeNode;
+  }
+  if (typeof maybeNode.getNativeRef === "function") {
+    const inner = maybeNode.getNativeRef();
+    if (inner && typeof inner === "object" && (inner as DomElement).nodeType === 1) {
+      return inner as DomElement;
+    }
+  }
+  return null;
+}
+
+function findScopedNativeComposerTextarea(anchor: DomElement): {
+  root: DomElement;
+  textarea: DomElement;
+} | null {
+  let cursor: DomElement | null = anchor;
+  for (let depth = 0; depth < 18 && cursor; depth += 1) {
+    if (cursor === (document?.body as unknown as DomElement)) break;
+    const root = cursor.querySelector?.('[data-testid="message-input-root"]') ?? null;
+    if (root) {
+      const textarea = root.querySelector?.("textarea[data-composer-input]") ?? null;
+      if (textarea) {
+        return { root, textarea };
+      }
+    }
+    cursor = cursor.parentElement;
+  }
+  return null;
+}
+
+export interface NativeComposerGhostTextOptions {
+  anchorNode: unknown;
+  enabled: boolean;
+  prompt: string | null;
+  composerPrompt: string;
+  activeIndex: number;
+  suggestionCount: number;
+  ghostTextColor: string;
+  badgeTextColor: string;
+  badgeBorderColor: string;
+  badgeBgColor: string;
+  onAccept(): void;
+  onCycle(delta: -1 | 1): void;
+}
+
+/**
+ * Renders an inline ghost-text suggestion overlay inside Paseo's native composer `<textarea>`
+ * on Web/Electron, hiding the native placeholder cleanly via a scoped CSS attribute without
+ * mutating React's `placeholder` prop.
+ *
+ * - Bare `Tab` accepts the ghost suggestion when the composer is empty and no menu is open.
+ * - `Alt+ArrowDown` / `Alt+ArrowUp` cycles across generated suggestions (`Shift+Tab` stays
+ *   untouched for Paseo's native permission-mode cycling).
+ * - Automatically detaches and cleans up all DOM nodes/listeners when disabled or unmounted.
+ */
+export function useNativeComposerGhostText(options: NativeComposerGhostTextOptions): void {
+  const {
+    anchorNode,
+    enabled,
+    prompt,
+    composerPrompt,
+    activeIndex,
+    suggestionCount,
+    ghostTextColor,
+    badgeTextColor,
+    badgeBorderColor,
+    badgeBgColor,
+    onAccept,
+    onCycle,
+  } = options;
+
+  const onAcceptRef = useRef(onAccept);
+  const onCycleRef = useRef(onCycle);
+  const stateRef = useRef({
+    enabled,
+    prompt,
+    composerPrompt,
+    activeIndex,
+    suggestionCount,
+    ghostTextColor,
+    badgeTextColor,
+    badgeBorderColor,
+    badgeBgColor,
+  });
+
+  onAcceptRef.current = onAccept;
+  onCycleRef.current = onCycle;
+  stateRef.current = {
+    enabled,
+    prompt,
+    composerPrompt,
+    activeIndex,
+    suggestionCount,
+    ghostTextColor,
+    badgeTextColor,
+    badgeBorderColor,
+    badgeBgColor,
+  };
+
+  const syncFnRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    syncFnRef.current?.();
+  }, [
+    enabled,
+    prompt,
+    composerPrompt,
+    activeIndex,
+    suggestionCount,
+    ghostTextColor,
+    badgeTextColor,
+    badgeBorderColor,
+    badgeBgColor,
+  ]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || typeof document === "undefined" || !enabled) {
+      return;
+    }
+    const anchor = unwrapWebDomElement(anchorNode);
+    if (!anchor) return;
+
+    let disposed = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let detachTarget: (() => void) | null = null;
+
+    const attachTo = (root: DomElement, textarea: DomElement) => {
+      const parent = textarea.parentElement;
+      if (!parent || !parent.style || !parent.appendChild) return;
+
+      ensureGhostPlaceholderStyle();
+
+      const computedParentPos = window?.getComputedStyle?.(parent)?.position;
+      let restoredParentPos: string | null = null;
+      if (!computedParentPos || computedParentPos === "static") {
+        restoredParentPos = parent.style.position ?? "";
+        parent.style.position = "relative";
+      }
+
+      const overlay = document.createElement("div");
+      overlay.setAttribute?.("data-better-sidechat-ghost-overlay", "1");
+      overlay.setAttribute?.("aria-hidden", "true");
+      if (overlay.style) {
+        Object.assign(overlay.style, {
+          position: "absolute",
+          pointerEvents: "none",
+          userSelect: "none",
+          overflow: "hidden",
+          boxSizing: "border-box",
+          whiteSpace: "pre-wrap",
+          wordBreak: "break-word",
+          zIndex: "1",
+          display: "none",
+        });
+      }
+
+      const textSpan = document.createElement("span");
+      const tabBadge = document.createElement("span");
+      tabBadge.textContent = "Tab";
+      if (tabBadge.style) {
+        Object.assign(tabBadge.style, {
+          display: "inline-block",
+          marginLeft: "6px",
+          padding: "0px 5px",
+          borderRadius: "4px",
+          borderWidth: "1px",
+          borderStyle: "solid",
+          fontSize: "11px",
+          lineHeight: "16px",
+          fontWeight: "500",
+          verticalAlign: "baseline",
+          opacity: "0.9",
+        });
+      }
+
+      const counterSpan = document.createElement("span");
+      if (counterSpan.style) {
+        Object.assign(counterSpan.style, {
+          display: "none",
+          marginLeft: "5px",
+          fontSize: "11px",
+          lineHeight: "16px",
+          opacity: "0.72",
+        });
+      }
+
+      overlay.appendChild?.(textSpan);
+      overlay.appendChild?.(tabBadge);
+      overlay.appendChild?.(counterSpan);
+      parent.appendChild(overlay);
+
+      let isComposing = false;
+
+      const syncOverlay = () => {
+        if (disposed) return;
+        const st = stateRef.current;
+        const rawValue = typeof textarea.value === "string" ? textarea.value : "";
+        const hasText =
+          rawValue.length > 0 || st.composerPrompt.length > 0 || isComposing;
+        const activePrompt = st.prompt?.trim() ?? "";
+
+        if (!st.enabled || !activePrompt || hasText) {
+          if (overlay.style) overlay.style.display = "none";
+          textarea.removeAttribute?.(GHOST_ACTIVE_ATTR);
+          return;
+        }
+
+        const cs = window?.getComputedStyle?.(textarea);
+        const top = textarea.offsetTop ?? 0;
+        const left = textarea.offsetLeft ?? 0;
+        const width = Math.max(40, (textarea.clientWidth ?? 0) - 24);
+        const height = Math.max(24, textarea.clientHeight ?? 46);
+
+        if (overlay.style) {
+          overlay.style.top = `${top}px`;
+          overlay.style.left = `${left}px`;
+          overlay.style.width = `${width}px`;
+          overlay.style.height = `${height}px`;
+          if (cs) {
+            if (cs.fontFamily) overlay.style.fontFamily = cs.fontFamily;
+            if (cs.fontSize) overlay.style.fontSize = cs.fontSize;
+            if (cs.fontWeight) overlay.style.fontWeight = cs.fontWeight;
+            if (cs.lineHeight) overlay.style.lineHeight = cs.lineHeight;
+            if (cs.letterSpacing) overlay.style.letterSpacing = cs.letterSpacing;
+            if (cs.paddingTop) overlay.style.paddingTop = cs.paddingTop;
+            if (cs.paddingRight) overlay.style.paddingRight = cs.paddingRight;
+            if (cs.paddingBottom) overlay.style.paddingBottom = cs.paddingBottom;
+            if (cs.paddingLeft) overlay.style.paddingLeft = cs.paddingLeft;
+          }
+          overlay.style.color = st.ghostTextColor;
+          overlay.style.display = "block";
+        }
+
+        const charBudget = Math.max(28, Math.min(108, Math.floor((width / 10) * 1.45)));
+        textSpan.textContent = formatGhostPromptPreview(activePrompt, charBudget);
+
+        if (tabBadge.style) {
+          tabBadge.style.color = st.badgeTextColor;
+          tabBadge.style.borderColor = st.badgeBorderColor;
+          tabBadge.style.backgroundColor = st.badgeBgColor;
+        }
+
+        if (counterSpan.style) {
+          if (st.suggestionCount > 1 && width >= 220) {
+            counterSpan.textContent = `⌥↓ ${st.activeIndex + 1}/${st.suggestionCount}`;
+            counterSpan.style.color = st.badgeTextColor;
+            counterSpan.style.display = "inline";
+          } else {
+            counterSpan.style.display = "none";
+          }
+        }
+
+        textarea.setAttribute?.(GHOST_ACTIVE_ATTR, "1");
+      };
+
+      const onKeyDown = (event: DomEvent) => {
+        const st = stateRef.current;
+        if (!st.enabled) return;
+        const rawValue = typeof textarea.value === "string" ? textarea.value : "";
+        const hasText = rawValue.length > 0 || st.composerPrompt.length > 0 || isComposing;
+        const isAutocompleteOpen = Boolean(
+          root.querySelector?.('[role="listbox"], [role="menu"]'),
+        );
+        const action = resolveGhostTextKeyAction({
+          event,
+          hasText,
+          hasSuggestion: Boolean(st.prompt?.trim()),
+          suggestionCount: st.suggestionCount,
+          isAutocompleteOpen,
+        });
+
+        if (action.kind === "accept") {
+          event.preventDefault?.();
+          event.stopPropagation?.();
+          onAcceptRef.current();
+          return;
+        }
+        if (action.kind === "cycle") {
+          event.preventDefault?.();
+          event.stopPropagation?.();
+          onCycleRef.current(action.delta);
+        }
+      };
+
+      const onInput = () => syncOverlay();
+      const onCompositionStart = () => {
+        isComposing = true;
+        syncOverlay();
+      };
+      const onCompositionEnd = () => {
+        isComposing = false;
+        syncOverlay();
+      };
+
+      textarea.addEventListener?.("keydown", onKeyDown, true);
+      textarea.addEventListener?.("input", onInput, false);
+      textarea.addEventListener?.("compositionstart", onCompositionStart, false);
+      textarea.addEventListener?.("compositionend", onCompositionEnd, false);
+      textarea.addEventListener?.("focus", onInput, false);
+      textarea.addEventListener?.("blur", onInput, false);
+
+      const resizeObserver =
+        typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncOverlay) : null;
+      resizeObserver?.observe(textarea);
+
+      syncFnRef.current = syncOverlay;
+      syncOverlay();
+
+      detachTarget = () => {
+        syncFnRef.current = null;
+        resizeObserver?.disconnect();
+        textarea.removeEventListener?.("keydown", onKeyDown, true);
+        textarea.removeEventListener?.("input", onInput, false);
+        textarea.removeEventListener?.("compositionstart", onCompositionStart, false);
+        textarea.removeEventListener?.("compositionend", onCompositionEnd, false);
+        textarea.removeEventListener?.("focus", onInput, false);
+        textarea.removeEventListener?.("blur", onInput, false);
+        textarea.removeAttribute?.(GHOST_ACTIVE_ATTR);
+        if (overlay.remove) {
+          overlay.remove();
+        } else {
+          try {
+            parent.removeChild?.(overlay);
+          } catch {
+            // Already detached
+          }
+        }
+        if (restoredParentPos !== null && parent.style) {
+          parent.style.position = restoredParentPos;
+        }
+      };
+    };
+
+    let attempts = 0;
+    const tryFindAndAttach = () => {
+      if (disposed) return;
+      const found = findScopedNativeComposerTextarea(anchor);
+      if (found) {
+        attachTo(found.root, found.textarea);
+        return;
+      }
+      attempts += 1;
+      if (attempts < 12) {
+        retryTimer = setTimeout(tryFindAndAttach, 150);
+      }
+    };
+
+    tryFindAndAttach();
+
+    return () => {
+      disposed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      detachTarget?.();
+      detachTarget = null;
+    };
+  }, [anchorNode, enabled]);
 }

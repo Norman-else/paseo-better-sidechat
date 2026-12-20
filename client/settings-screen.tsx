@@ -18,6 +18,7 @@ import {
   DEFAULT_SIDECHAT_SETTINGS,
   type DefaultPermissionMode,
   type MainChatNextPromptAction,
+  type MainChatNextPromptStyle,
   sidechatSettings,
   type SidechatSettingsValues,
   type StarterModelMode,
@@ -26,6 +27,7 @@ import {
   notifyComposerPillPreference,
   notifyMainChatNextPromptActionPreference,
   notifyMainChatNextPromptsPreference,
+  notifyMainChatNextPromptStylePreference,
 } from "./handoff";
 import { useMessages } from "./messages";
 import { stableScrollbarStyle, useHostAppearance } from "./web";
@@ -59,6 +61,9 @@ export function SidechatSettingsScreen({ theme }: PluginSurfaceProps) {
       }
       if (patch.mainChatNextPromptAction !== undefined) {
         notifyMainChatNextPromptActionPreference(patch.mainChatNextPromptAction);
+      }
+      if (patch.mainChatNextPromptStyle !== undefined) {
+        notifyMainChatNextPromptStylePreference(patch.mainChatNextPromptStyle);
       }
     });
   };
@@ -241,11 +246,28 @@ export function SidechatSettingsScreen({ theme }: PluginSurfaceProps) {
             onValueChange={(showMainChatNextPrompts) => update({ showMainChatNextPrompts })}
           />
 
+          <SettingsSelect<MainChatNextPromptStyle>
+            label={t("settingMainChatNextPromptStyleLabel")}
+            hint={t("settingMainChatNextPromptStyleHint")}
+            value={values.mainChatNextPromptStyle}
+            disabled={disabled || !values.showMainChatNextPrompts}
+            options={[
+              { label: t("mainChatNextPromptStyleBoth"), value: "both" },
+              { label: t("mainChatNextPromptStyleInline"), value: "inline" },
+              { label: t("mainChatNextPromptStyleList"), value: "list" },
+            ]}
+            onValueChange={(mainChatNextPromptStyle) => update({ mainChatNextPromptStyle })}
+          />
+
           <SettingsSelect<MainChatNextPromptAction>
             label={t("settingMainChatNextPromptActionLabel")}
             hint={t("settingMainChatNextPromptActionHint")}
             value={values.mainChatNextPromptAction}
-            disabled={disabled || !values.showMainChatNextPrompts}
+            disabled={
+              disabled ||
+              !values.showMainChatNextPrompts ||
+              values.mainChatNextPromptStyle === "inline"
+            }
             options={[
               { label: t("mainChatNextPromptActionSend"), value: "send" },
               { label: t("mainChatNextPromptActionFill"), value: "fill" },
@@ -281,6 +303,9 @@ export function SidechatSettingsScreen({ theme }: PluginSurfaceProps) {
                   );
                   notifyMainChatNextPromptActionPreference(
                     DEFAULT_SIDECHAT_SETTINGS.mainChatNextPromptAction,
+                  );
+                  notifyMainChatNextPromptStylePreference(
+                    DEFAULT_SIDECHAT_SETTINGS.mainChatNextPromptStyle,
                   );
                 }
               });

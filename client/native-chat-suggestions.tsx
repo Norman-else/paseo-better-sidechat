@@ -10,22 +10,32 @@ import {
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import { deriveSidechatPalette } from "../shared/appearance";
 import { starterSuggestionsRpc } from "../shared/contracts";
+import {
+  cycleSuggestionIndex,
+  resolveEffectiveNextPromptDisplay,
+} from "../shared/ghost-text";
 import {
   DEFAULT_SIDECHAT_SETTINGS,
   sidechatSettings,
   type MainChatNextPromptAction,
+  type MainChatNextPromptStyle,
 } from "../shared/settings";
 import type { StarterPromptItem } from "../shared/starters";
 import {
   subscribeMainChatNextPromptActionPreference,
   subscribeMainChatNextPromptsPreference,
+  subscribeMainChatNextPromptStylePreference,
 } from "./handoff";
 import { useMessages } from "./messages";
 import { Spinner } from "./spinner";
-import { pointerCursorStyle, useHostAppearance } from "./web";
+import {
+  pointerCursorStyle,
+  useHostAppearance,
+  useNativeComposerGhostText,
+} from "./web";
 
 export interface NativeChatFooterItemProps extends PluginHostProps {
   agentId: string;
@@ -33,15 +43,15 @@ export interface NativeChatFooterItemProps extends PluginHostProps {
 }
 
 /**
- * Renders contextual "Next Suggest Prompts" directly at the bottom of Paseo's native Chat
- * timeline via `client.addChatFooterItem`.
+ * Renders contextual "Next Suggest Prompts" for Paseo's native Chat via `client.addChatFooterItem`:
  *
- * - Automatically pre-generated when each main turn completes (backed by `agent.turn.after`
- *   on the server, sharing the same in-flight promise & cache so switching tabs never re-runs).
- * - Clicking the row performs the user's configured default action (`send` immediately or `fill`
- *   into the composer), while the trailing icon button performs the opposite action.
- * - Hidden while the agent is running, waiting on permissions, on empty chats, or when disabled
- *   in Better Sidechat Settings.
+ * - Supports three display styles (`both`, `inline`, `list`):
+ *   - `inline`: Renders ghost-text directly inside the native composer (`Tab` to accept,
+ *     `Alt+Down`/`Alt+Up` to cycle) with zero vertical footprint in the chat timeline.
+ *   - `list`: Renders clickable rows below the latest reply (primary click sends or fills per
+ *     settings; trailing icon performs the alternate action).
+ *   - `both`: Shows both surfaces in sync (with a `Tab` badge marking the active ghost item).
+ * - Hidden while the agent is running, waiting on permissions, on empty chats, or when disabled.
  */
 export function NativeChatSuggestionsFooter({
   theme,
@@ -56,11 +66,14 @@ export function NativeChatSuggestionsFooter({
   const toast = useToast();
   const paseo = usePaseo();
 
+  const [anchorNode, setAnchorNode] = useState<unknown>(null);
+
   const settingsState = useSettings(sidechatSettings);
   const [liveEnabledOverride, setLiveEnabledOverride] = useState<boolean | null>(null);
   const [liveActionOverride, setLiveActionOverride] = useState<MainChatNextPromptAction | null>(
     null,
   );
+  const [liveStyleOverride, setLiveStyleOverride] = useState<MainChatNextPromptStyle | null>(null);
 
   useEffect(() => {
     const unsubEnabled = subscribeMainChatNextPromptsPreference((enabled) => {
@@ -69,9 +82,13 @@ export function NativeChatSuggestionsFooter({
     const unsubAction = subscribeMainChatNextPromptActionPreference((action) => {
       setLiveActionOverride(action);
     });
+    const unsubStyle = subscribeMainChatNextPromptStylePreference((style) => {
+      setLiveStyleOverride(style);
+    });
     return () => {
       unsubEnabled();
       unsubAction();
+      unsubStyle();
     };
   }, []);
 
@@ -79,6 +96,8 @@ export function NativeChatSuggestionsFooter({
     settingsState.status === "ready" ? settingsState.values.showMainChatNextPrompts : null;
   const readyAction =
     settingsState.status === "ready" ? settingsState.values.mainChatNextPromptAction : null;
+  const readyStyle =
+    settingsState.status === "ready" ? settingsState.values.mainChatNextPromptStyle : null;
 
   useEffect(() => {
     if (readyEnabled !== null) {
@@ -92,12 +111,25 @@ export function NativeChatSuggestionsFooter({
     }
   }, [readyAction]);
 
+  useEffect(() => {
+    if (readyStyle !== null) {
+      setLiveStyleOverride(null);
+    }
+  }, [readyStyle]);
+
   const prefs =
     settingsState.status === "ready" ? settingsState.values : DEFAULT_SIDECHAT_SETTINGS;
   const featureEnabled =
     liveEnabledOverride !== null ? liveEnabledOverride : prefs.showMainChatNextPrompts;
   const clickAction: MainChatNextPromptAction =
     liveActionOverride !== null ? liveActionOverride : prefs.mainChatNextPromptAction;
+  const displayStyle: MainChatNextPromptStyle =
+    liveStyleOverride !== null ? liveStyleOverride : prefs.mainChatNextPromptStyle;
+
+  const { showInlineGhost, showFooterList } = resolveEffectiveNextPromptDisplay(
+    displayStyle,
+    Platform.OS === "web",
+  );
 
   const agent = useAgent(agentId);
   const workspace = useWorkspace(agent?.workspaceId ?? "");
@@ -110,6 +142,7 @@ export function NativeChatSuggestionsFooter({
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
   const [filledItemId, setFilledItemId] = useState<string | null>(null);
   const [sendingItemId, setSendingItemId] = useState<string | null>(null);
+  const [activeGhostIndex, setActiveGhostIndex] = useState(0);
   const [manualOverride, setManualOverride] = useState<{
     agentId: string;
     cacheKey: string | null;
@@ -121,6 +154,7 @@ export function NativeChatSuggestionsFooter({
     setDismissedKey(null);
     setFilledItemId(null);
     setSendingItemId(null);
+    setActiveGhostIndex(0);
     setManualOverride(null);
     prevStatusRef.current = agent?.status;
   }, [agentId]);
@@ -132,6 +166,7 @@ export function NativeChatSuggestionsFooter({
       setDismissedKey(null);
       setFilledItemId(null);
       setSendingItemId(null);
+      setActiveGhostIndex(0);
       setManualOverride(null);
     } else if (nextStatus === "running") {
       setSendingItemId(null);
@@ -182,6 +217,7 @@ export function NativeChatSuggestionsFooter({
     if (!isEligibleMainAgent || refreshing || sendingItemId) return;
     setRefreshing(true);
     setFilledItemId(null);
+    setActiveGhostIndex(0);
     try {
       const refreshed = await callStarterSuggestions({
         agentId,
@@ -270,11 +306,50 @@ export function NativeChatSuggestionsFooter({
     return [];
   }, [manualOverride, agentId, activeCacheKey, suggestionsQuery.data]);
 
+  const safeGhostIndex = items.length > 0 ? activeGhostIndex % items.length : 0;
+  const activeGhostItem = items[safeGhostIndex] ?? null;
+
   const isLoading =
     refreshing ||
     (isEligibleMainAgent &&
       dismissedKey !== settledStamp &&
       (suggestionsQuery.isLoading || suggestionsQuery.isFetching));
+
+  const ghostEnabled = Boolean(
+    showInlineGhost &&
+      isEligibleMainAgent &&
+      dismissedKey !== settledStamp &&
+      !isLoading &&
+      !sendingItemId &&
+      activeGhostItem,
+  );
+
+  const handleAcceptGhost = useCallback(() => {
+    if (!activeGhostItem) return;
+    handleFillComposer(activeGhostItem);
+  }, [activeGhostItem, handleFillComposer]);
+
+  const handleCycleGhost = useCallback(
+    (delta: -1 | 1) => {
+      setActiveGhostIndex((prev) => cycleSuggestionIndex(prev, delta, items.length));
+    },
+    [items.length],
+  );
+
+  useNativeComposerGhostText({
+    anchorNode,
+    enabled: ghostEnabled,
+    prompt: activeGhostItem?.prompt ?? null,
+    composerPrompt: mainComposer?.prompt ?? "",
+    activeIndex: safeGhostIndex,
+    suggestionCount: items.length,
+    ghostTextColor: palette.foregroundExtraMuted,
+    badgeTextColor: colors.foregroundMuted,
+    badgeBorderColor: colors.border,
+    badgeBgColor: colors.surface2,
+    onAccept: handleAcceptGhost,
+    onCycle: handleCycleGhost,
+  });
 
   // Only show loading skeletons after a live turn just finished (`turnSettleEpoch > 0`) or
   // when the user explicitly clicked Refresh — avoids flashing skeletons on brand-new empty chats.
@@ -286,9 +361,27 @@ export function NativeChatSuggestionsFooter({
     return null;
   }
 
+  // Inline-only mode: render an invisible zero-height DOM anchor so the ghost-text hook can
+  // scope strictly to this chat pane's native `<textarea>` without taking timeline space.
+  if (!showFooterList) {
+    return (
+      <View
+        ref={setAnchorNode}
+        pointerEvents="none"
+        style={{ width: 0, height: 0, overflow: "hidden" }}
+      />
+    );
+  }
+
   // Empty chat (no assistant reply yet) or failed with no suggestions: keep native chat clean.
   if (!showLoadingSkeleton && items.length === 0) {
-    return null;
+    return (
+      <View
+        ref={setAnchorNode}
+        pointerEvents="none"
+        style={{ width: 0, height: 0, overflow: "hidden" }}
+      />
+    );
   }
 
   const compact = layout.compact;
@@ -298,6 +391,7 @@ export function NativeChatSuggestionsFooter({
 
   return (
     <View
+      ref={setAnchorNode}
       style={{
         width: "100%",
         marginTop: 10,
@@ -418,9 +512,10 @@ export function NativeChatSuggestionsFooter({
                 />
               </View>
             ))
-          : items.map((item) => {
+          : items.map((item, idx) => {
               const isFilled = filledItemId === item.id;
               const isSendingThis = sendingItemId === item.id;
+              const isGhostTarget = showInlineGhost && idx === safeGhostIndex;
               const rowDisabled = Boolean(sendingItemId);
 
               return (
@@ -487,6 +582,28 @@ export function NativeChatSuggestionsFooter({
                     >
                       {item.title}
                     </Text>
+                    {isGhostTarget && !compact ? (
+                      <View
+                        style={{
+                          paddingHorizontal: 5,
+                          paddingVertical: 1,
+                          borderRadius: 4,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          backgroundColor: colors.surface2,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            fontWeight: "500",
+                            color: colors.foregroundMuted,
+                          }}
+                        >
+                          Tab
+                        </Text>
+                      </View>
+                    ) : null}
                     <Icon
                       name={
                         defaultSends

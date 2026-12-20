@@ -1,4 +1,7 @@
-import type { MainChatNextPromptAction } from "../shared/settings";
+import type {
+  MainChatNextPromptAction,
+  MainChatNextPromptStyle,
+} from "../shared/settings";
 
 export type SidechatHandoffIntent =
   | { kind: "prompt"; id: string; text: string; createdAt: number }
@@ -112,5 +115,22 @@ export function subscribeMainChatNextPromptActionPreference(
   mainChatNextPromptActionListeners.add(listener);
   return () => {
     mainChatNextPromptActionListeners.delete(listener);
+  };
+}
+
+const mainChatNextPromptStyleListeners = new Set<(style: MainChatNextPromptStyle) => void>();
+
+export function notifyMainChatNextPromptStylePreference(style: MainChatNextPromptStyle): void {
+  for (const listener of mainChatNextPromptStyleListeners) {
+    listener(style);
+  }
+}
+
+export function subscribeMainChatNextPromptStylePreference(
+  listener: (style: MainChatNextPromptStyle) => void,
+): () => void {
+  mainChatNextPromptStyleListeners.add(listener);
+  return () => {
+    mainChatNextPromptStyleListeners.delete(listener);
   };
 }

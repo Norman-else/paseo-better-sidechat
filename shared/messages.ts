@@ -224,6 +224,12 @@ export const en = {
   settingMainChatNextPromptsLabel: "Show next prompt suggestions in native chat",
   settingMainChatNextPromptsHint:
     "Automatically generates contextual next-step prompts below each main chat reply",
+  settingMainChatNextPromptStyleLabel: "Next prompt display style",
+  settingMainChatNextPromptStyleHint:
+    "Inline ghost text lets you press Tab to accept (Alt+Down to cycle) right inside the composer on desktop/web",
+  mainChatNextPromptStyleBoth: "Both (composer Tab ghost + bottom list)",
+  mainChatNextPromptStyleInline: "Inline composer ghost text only (Tab)",
+  mainChatNextPromptStyleList: "Bottom suggestion list only",
   settingMainChatNextPromptActionLabel: "Next prompt click behavior",
   settingMainChatNextPromptActionHint:
     "Choose what clicking a suggestion does; the trailing icon always performs the alternate action",
@@ -457,6 +463,12 @@ export const zh: LocaleTable = {
   settingMainChatNextPromptsLabel: "在原生聊天显示「下一步建议」",
   settingMainChatNextPromptsHint:
     "每轮主对话回复结束后自动在聊天底部生成下一步建议",
+  settingMainChatNextPromptStyleLabel: "「下一步建议」展示方式",
+  settingMainChatNextPromptStyleHint:
+    "输入框内联模式会在桌面/Web 端空输入框中显示灰色预测提示，按 Tab 直接接受、⌥↓ 切换下一条",
+  mainChatNextPromptStyleBoth: "同时显示（输入框 Tab 内联 + 底部列表）",
+  mainChatNextPromptStyleInline: "仅输入框内联（按 Tab 接受）",
+  mainChatNextPromptStyleList: "仅底部建议列表",
   settingMainChatNextPromptActionLabel: "点击「下一步建议」时的行为",
   settingMainChatNextPromptActionHint:
     "决定点击建议项时直接发送还是先填入输入框，右侧小图标始终支持执行另一动作",
