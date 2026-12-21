@@ -836,38 +836,58 @@ export function useNativeComposerGhostText(options: NativeComposerGhostTextOptio
       }
 
       const textSpan = document.createElement("span");
+      const keycapBaseStyle: Record<string, string> = {
+        display: "inline-block",
+        padding: "0px 5px",
+        borderRadius: "4px",
+        borderWidth: "1px",
+        borderStyle: "solid",
+        fontSize: "11px",
+        lineHeight: "16px",
+        fontWeight: "500",
+        verticalAlign: "baseline",
+        opacity: "0.9",
+      };
+
+      const hintGroup = document.createElement("span");
+      if (hintGroup.style) {
+        Object.assign(hintGroup.style, {
+          display: "inline-flex",
+          alignItems: "center",
+          gap: "4px",
+          marginLeft: "6px",
+          verticalAlign: "baseline",
+          whiteSpace: "nowrap",
+        });
+      }
+
       const tabBadge = document.createElement("span");
       tabBadge.textContent = "Tab";
       if (tabBadge.style) {
-        Object.assign(tabBadge.style, {
-          display: "inline-block",
-          marginLeft: "6px",
-          padding: "0px 5px",
-          borderRadius: "4px",
-          borderWidth: "1px",
-          borderStyle: "solid",
-          fontSize: "11px",
-          lineHeight: "16px",
-          fontWeight: "500",
-          verticalAlign: "baseline",
-          opacity: "0.9",
-        });
+        Object.assign(tabBadge.style, keycapBaseStyle);
+      }
+
+      const cycleBadge = document.createElement("span");
+      cycleBadge.textContent = "⌥↓";
+      if (cycleBadge.style) {
+        Object.assign(cycleBadge.style, keycapBaseStyle, { display: "none" });
       }
 
       const counterSpan = document.createElement("span");
       if (counterSpan.style) {
         Object.assign(counterSpan.style, {
           display: "none",
-          marginLeft: "5px",
           fontSize: "11px",
           lineHeight: "16px",
           opacity: "0.72",
         });
       }
 
+      hintGroup.appendChild?.(tabBadge);
+      hintGroup.appendChild?.(cycleBadge);
+      hintGroup.appendChild?.(counterSpan);
       overlay.appendChild?.(textSpan);
-      overlay.appendChild?.(tabBadge);
-      overlay.appendChild?.(counterSpan);
+      overlay.appendChild?.(hintGroup);
       parent.appendChild(overlay);
 
       let isComposing = false;
@@ -921,9 +941,21 @@ export function useNativeComposerGhostText(options: NativeComposerGhostTextOptio
           tabBadge.style.backgroundColor = st.badgeBgColor;
         }
 
+        const showCycleControls = st.suggestionCount > 1 && width >= 220;
+        if (cycleBadge.style) {
+          if (showCycleControls) {
+            cycleBadge.style.color = st.badgeTextColor;
+            cycleBadge.style.borderColor = st.badgeBorderColor;
+            cycleBadge.style.backgroundColor = st.badgeBgColor;
+            cycleBadge.style.display = "inline-block";
+          } else {
+            cycleBadge.style.display = "none";
+          }
+        }
+
         if (counterSpan.style) {
-          if (st.suggestionCount > 1 && width >= 220) {
-            counterSpan.textContent = `⌥↓ ${st.activeIndex + 1}/${st.suggestionCount}`;
+          if (showCycleControls) {
+            counterSpan.textContent = `${st.activeIndex + 1}/${st.suggestionCount}`;
             counterSpan.style.color = st.badgeTextColor;
             counterSpan.style.display = "inline";
           } else {
