@@ -68,6 +68,18 @@ function compactText(text: string, maxChars: number): string {
 }
 
 /**
+ * Strips inline Markdown formatting (inline code backticks and `**bold**`) from generated
+ * suggestion titles/prompts so plain-text `<textarea>` inputs and ghost-text overlays never
+ * show raw backtick syntax, while preserving identifiers such as `get_current_environment`
+ * and Python dunder names like `__init__`.
+ */
+export function stripInlineMarkdownFormatting(text: string): string {
+  return text
+    .replace(/`+([^`\n]+?)`+/g, "$1")
+    .replace(/\*\*([^*\n]+?)\*\*/g, "$1");
+}
+
+/**
  * Preserves BOTH the opening context and the closing conclusions/open-questions of a long
  * message (since agents almost always put unresolved questions, risks, and next steps at the END).
  */
@@ -616,8 +628,11 @@ export function buildContextualStarterPrompts(input: {
 
   const candidates: StarterPromptItem[] = [];
   const pushUnique = (icon: StarterIconName, title: string, prompt: string) => {
-    const cleanTitle = compactText(title, lang === "zh" || lang === "ja" || lang === "ko" ? 26 : 54);
-    const cleanPrompt = prompt.trim();
+    const cleanTitle = compactText(
+      stripInlineMarkdownFormatting(title),
+      lang === "zh" || lang === "ja" || lang === "ko" ? 26 : 54,
+    );
+    const cleanPrompt = stripInlineMarkdownFormatting(prompt).trim();
     if (!cleanTitle || !cleanPrompt) return;
     if (candidates.some((c) => c.title === cleanTitle)) return;
     candidates.push({
@@ -711,7 +726,7 @@ export function buildContextualStarterPrompts(input: {
       pushUnique(
         "Search",
         `${compactText(primarySym, 18)} 具体是怎么处理的？`,
-        `主会话最新消息提到了 \`${primarySym}\`${secondarySym ? `（以及 \`${secondarySym}\`）` : ""}，请帮我追踪它在代码或配置里的具体实现与生效逻辑。`,
+        `主会话最新消息提到了 ${primarySym}${secondarySym ? `（以及 ${secondarySym}）` : ""}，请帮我追踪它在代码或配置里的具体实现与生效逻辑。`,
       );
     }
 
@@ -784,7 +799,7 @@ export function buildContextualStarterPrompts(input: {
       );
     }
     if (primaryFile || primarySym) {
-      const target = primarySym ? `\`${primarySym}\`` : primaryFile!;
+      const target = primarySym || primaryFile!;
       pushUnique(
         "ShieldAlert",
         `${compactText(primarySym || primaryFile!, 18)} のエッジケースを確認`,
@@ -827,7 +842,7 @@ export function buildContextualStarterPrompts(input: {
       );
     }
     if (primaryFile || primarySym) {
-      const target = primarySym ? `\`${primarySym}\`` : primaryFile!;
+      const target = primarySym || primaryFile!;
       pushUnique(
         "ShieldAlert",
         `${compactText(primarySym || primaryFile!, 18)} 관련 엣지 케이스 점검`,
@@ -898,7 +913,7 @@ export function buildContextualStarterPrompts(input: {
     pushUnique(
       "Search",
       `How does ${compactText(primarySym, 28)} work end-to-end?`,
-      `The main agent's latest message referenced \`${primarySym}\`. Trace where it is defined, read, and enforced in the codebase, including its edge cases.`,
+      `The main agent's latest message referenced ${primarySym}. Trace where it is defined, read, and enforced in the codebase, including its edge cases.`,
     );
   }
 
@@ -937,8 +952,11 @@ export function buildContextualMainNextPrompts(input: {
   const { lang } = detectConversationLanguage(input.entries, input.fallbackLocale ?? "en");
   const candidates: StarterPromptItem[] = [];
   const pushUnique = (icon: StarterIconName, title: string, prompt: string) => {
-    const cleanTitle = compactText(title, lang === "zh" || lang === "ja" || lang === "ko" ? 26 : 54);
-    const cleanPrompt = prompt.trim();
+    const cleanTitle = compactText(
+      stripInlineMarkdownFormatting(title),
+      lang === "zh" || lang === "ja" || lang === "ko" ? 26 : 54,
+    );
+    const cleanPrompt = stripInlineMarkdownFormatting(prompt).trim();
     if (!cleanTitle || !cleanPrompt) return;
     if (candidates.some((c) => c.title === cleanTitle)) return;
     candidates.push({
@@ -1014,8 +1032,8 @@ export function buildContextualMainNextPrompts(input: {
     if (primarySym) {
       pushUnique(
         "Search",
-        `带我看看 \`${compactText(primarySym, 16)}\` 的实现`,
-        `带我具体看一下 \`${primarySym}\` 的实现细节和调用流程。`,
+        `带我看看 ${compactText(primarySym, 16)} 的实现`,
+        `带我具体看一下 ${primarySym} 的实现细节和调用流程。`,
       );
     } else if (primaryFile) {
       pushUnique(
@@ -1144,8 +1162,8 @@ export function buildContextualMainNextPrompts(input: {
   if (primarySym) {
     pushUnique(
       "Search",
-      `Walk through \`${compactText(primarySym, 26)}\``,
-      `Walk me through how \`${primarySym}\` is implemented and used in this codebase.`,
+      `Walk through ${compactText(primarySym, 26)}`,
+      `Walk me through how ${primarySym} is implemented and used in this codebase.`,
     );
   } else if (primaryFile) {
     pushUnique(
@@ -1482,6 +1500,7 @@ export function buildAiStarterGenerationPrompt(input: {
     "4. **STYLE**:",
     "   - `title`: Natural, conversational question/action phrased the way the user thinks it (Chinese/Japanese/Korean: <= 22 chars; English: <= 46 chars).",
     "   - `prompt`: 1–2 crisp, self-contained sentences naming exact IDs, statuses, tables, files, or options so Sidechat can answer or look them up immediately.",
+    "   - Plain text only: NEVER wrap identifiers, file paths, or commands in Markdown backticks (`...`) or bold (**...**).",
     `   - Language: Write BOTH \`title\` and \`prompt\` in ${langInstruction}.`,
     `   - \`icon\`: Choose from ${STARTER_ICON_NAMES.join(", ")}.`,
     "",
@@ -1551,6 +1570,7 @@ export function buildAiMainNextPromptsPrompt(input: {
     "4. **STYLE**:",
     "   - `title`: Crisp, natural button label (Chinese/Japanese/Korean: <= 24 chars; English: <= 48 chars).",
     "   - `prompt`: 1–2 concise, ready-to-send sentences naming exact files, symbols, options, or steps so clicking fills the composer with a prompt the user can send immediately or tweak.",
+    "   - Plain text only: NEVER wrap identifiers, file paths, or commands in Markdown backticks (`...`) or bold (**...**) since they appear in a plain-text input box.",
     `   - Language: Write BOTH \`title\` and \`prompt\` in ${langInstruction}.`,
     `   - \`icon\`: Choose from ${STARTER_ICON_NAMES.join(", ")}.`,
     "",
@@ -1612,8 +1632,14 @@ export function parseAiStarterResponse(rawText: string): StarterPromptItem[] | n
       for (const entry of rawList) {
         if (!entry || typeof entry !== "object") continue;
         const rec = entry as Record<string, unknown>;
-        const title = typeof rec.title === "string" ? rec.title.replace(/\s+/g, " ").trim() : "";
-        const prompt = typeof rec.prompt === "string" ? rec.prompt.trim() : "";
+        const title =
+          typeof rec.title === "string"
+            ? stripInlineMarkdownFormatting(rec.title).replace(/\s+/g, " ").trim()
+            : "";
+        const prompt =
+          typeof rec.prompt === "string"
+            ? stripInlineMarkdownFormatting(rec.prompt).trim()
+            : "";
         if (!title || !prompt) continue;
         const normKey = title.toLowerCase();
         if (seenTitles.has(normKey)) continue;

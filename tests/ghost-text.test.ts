@@ -129,8 +129,12 @@ test("resolveEffectiveNextPromptDisplay handles web modes and falls back to list
   });
 });
 
-test("formatGhostPromptPreview flattens whitespace and clamps cleanly", () => {
+test("formatGhostPromptPreview strips inline Markdown, flattens whitespace, and clamps cleanly", () => {
   assert.equal(formatGhostPromptPreview("  继续\n  下一课：工具  ", 40), "继续 下一课：工具");
+  assert.equal(
+    formatGhostPromptPreview("先查一下 `mac-postgresql` 的 **只读开关** 和 `__init__`", 80),
+    "先查一下 mac-postgresql 的 只读开关 和 __init__",
+  );
   const clamped = formatGhostPromptPreview("a".repeat(80), 20);
   assert.equal(clamped.length, 20);
   assert.ok(clamped.endsWith("…"));

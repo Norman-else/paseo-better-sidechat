@@ -1,4 +1,5 @@
 import type { MainChatNextPromptStyle } from "./settings";
+import { stripInlineMarkdownFormatting } from "./starters";
 
 export interface GhostTextKeyEventLike {
   key?: string;
@@ -98,7 +99,7 @@ export function resolveEffectiveNextPromptDisplay(
  * so the trailing `Tab` keycap pill always stays visible without vertical clipping.
  */
 export function formatGhostPromptPreview(prompt: string, maxChars = 110): string {
-  const singleLine = prompt.replace(/\s+/g, " ").trim();
+  const singleLine = stripInlineMarkdownFormatting(prompt).replace(/\s+/g, " ").trim();
   if (singleLine.length <= maxChars) return singleLine;
   return `${singleLine.slice(0, Math.max(12, maxChars - 1)).trimEnd()}…`;
 }

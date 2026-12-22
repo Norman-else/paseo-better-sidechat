@@ -25,6 +25,7 @@ import {
 } from "../shared/settings";
 import {
   isLikelyPopulatedAgentSession,
+  stripInlineMarkdownFormatting,
   type StarterPromptItem,
 } from "../shared/starters";
 import {
@@ -352,11 +353,12 @@ export function NativeChatSuggestionsFooter({
         toast.error(t("mainNextPromptFillUnavailable"));
         return;
       }
-      mainComposer.setPrompt(item.prompt);
+      const cleanPrompt = stripInlineMarkdownFormatting(item.prompt);
+      mainComposer.setPrompt(cleanPrompt);
       setFilledItemId(item.id);
       void mainComposer
         .focus({
-          selection: { start: item.prompt.length, end: item.prompt.length },
+          selection: { start: cleanPrompt.length, end: cleanPrompt.length },
         })
         .catch(() => {});
     },

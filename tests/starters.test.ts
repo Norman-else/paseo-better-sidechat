@@ -14,6 +14,7 @@ import {
   resolveStarterHelperSafetyConfig,
   shouldAutoGenerateMainNextPrompts,
   shouldUseAiStarters,
+  stripInlineMarkdownFormatting,
   type TimelineEntryLike,
 } from "../shared/starters";
 import { sidechatSettings } from "../shared/settings";
@@ -701,4 +702,35 @@ test("isLikelyPopulatedAgentSession distinguishes past conversations from brand-
     }),
     true,
   );
+});
+
+test("stripInlineMarkdownFormatting and parseAiStarterResponse remove backticks/bold while keeping identifiers intact", () => {
+  assert.equal(
+    stripInlineMarkdownFormatting(
+      "先只读查一下 Mac 上 `mac-postgresql` 的 **只读开关** 和 `__init__` / `get_current_environment`",
+    ),
+    "先只读查一下 Mac 上 mac-postgresql 的 只读开关 和 __init__ / get_current_environment",
+  );
+
+  const parsed = parseAiStarterResponse(
+    JSON.stringify({
+      starters: [
+        {
+          icon: "Search",
+          title: "查清 `mac-postgresql` 默认只读",
+          prompt: "查一下 `mac-postgresql` 的 `get_current_environment` 和 **只读配置**。",
+        },
+        {
+          icon: "Workflow",
+          title: "分析 `__init__` 初始化链路",
+          prompt: "走一遍 `chat_sdk/loop.py` 里的 `__init__` 逻辑。",
+        },
+      ],
+    }),
+  );
+  assert.ok(parsed && parsed.length === 2);
+  assert.equal(parsed[0].title, "查清 mac-postgresql 默认只读");
+  assert.equal(parsed[0].prompt, "查一下 mac-postgresql 的 get_current_environment 和 只读配置。");
+  assert.equal(parsed[1].title, "分析 __init__ 初始化链路");
+  assert.equal(parsed[1].prompt, "走一遍 chat_sdk/loop.py 里的 __init__ 逻辑。");
 });
