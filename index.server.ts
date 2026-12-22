@@ -51,6 +51,7 @@ import {
   detectConversationLanguage,
   MAIN_NEXT_PROMPT_SYSTEM_PROMPT,
   parseAiStarterResponse,
+  resolveEffectiveFingerprintStatus,
   resolveStarterHelperSafetyConfig,
   shouldAutoGenerateMainNextPrompts,
   shouldUseAiStarters,
@@ -907,6 +908,7 @@ export default function contribute(server: PluginServerContext) {
     target: StarterSuggestionTarget;
     mode: "instant" | "ai";
     forceRefresh: boolean;
+    forceSettled?: boolean;
     paseo: ServerPaseoApi;
   }): Promise<{
     starters: StarterPromptItem[];
@@ -915,7 +917,17 @@ export default function contribute(server: PluginServerContext) {
     cacheKey: string | null;
     modelId?: string | null;
   }> => {
-    const { agentId, workspaceId, projectId, locale, target, mode, forceRefresh, paseo } = input;
+    const {
+      agentId,
+      workspaceId,
+      projectId,
+      locale,
+      target,
+      mode,
+      forceRefresh,
+      forceSettled,
+      paseo,
+    } = input;
     const emptyFallback = () => ({
       starters: target === "main_chat" ? [] : buildDefaultStarterPrompts(locale),
       source: "default" as const,
@@ -927,18 +939,42 @@ export default function contribute(server: PluginServerContext) {
     try {
       const prefs = await readSettings();
       const starterModelMode = prefs.starterModelMode ?? "smart";
-      const timeline = await paseo.agents.ref(agentId).timeline.refetch({
+      let timeline = await paseo.agents.ref(agentId).timeline.refetch({
         direction: "tail",
         limit: 120,
       });
 
       if (timeline.error || !timeline.agent) {
+        const message = timeline.error || "Main session timeline unavailable";
+        console.warn(`[BetterSidechat] Starter timeline fetch failed (${target}/${agentId}): ${message}`);
+        if (target === "main_chat") {
+          throw new Error(message);
+        }
         return emptyFallback();
       }
 
-      const hasAssistantMessage = timeline.entries.some(
-        (e) => e.item.type === "assistant_message" && e.item.text.trim().length > 0,
-      );
+      const hasAssistantIn = (entries: typeof timeline.entries) =>
+        entries.some((e) => e.item.type === "assistant_message" && e.item.text.trim().length > 0);
+
+      let hasAssistantMessage = hasAssistantIn(timeline.entries);
+      // Long turns with many trailing tool/subagent rows can push the last assistant bubble past
+      // the 120-item tail window; widen once with `wholeTurns: true` before treating as empty.
+      if (!hasAssistantMessage && timeline.entries.length >= 120) {
+        const wider = await paseo.agents
+          .ref(agentId)
+          .timeline.refetch({ direction: "tail", limit: 240, wholeTurns: true })
+          .catch(() => null);
+        if (wider && !wider.error && wider.agent) {
+          timeline = wider;
+          hasAssistantMessage = hasAssistantIn(timeline.entries);
+        }
+      }
+
+      const timelineAgent = timeline.agent;
+      if (!timelineAgent) {
+        return emptyFallback();
+      }
+
       const hasAnyMessage =
         hasAssistantMessage ||
         timeline.entries.some(
@@ -949,9 +985,13 @@ export default function contribute(server: PluginServerContext) {
         return emptyFallback();
       }
 
+      const effectiveStatus = resolveEffectiveFingerprintStatus(
+        timelineAgent.status,
+        forceSettled || target === "main_chat",
+      );
       const fingerprint = computeMainStarterFingerprint(
         agentId,
-        timeline.agent.status,
+        effectiveStatus,
         timeline.entries,
       );
       const cacheKey =
@@ -976,14 +1016,14 @@ export default function contribute(server: PluginServerContext) {
       const contextual =
         target === "main_chat"
           ? buildContextualMainNextPrompts({
-              title: timeline.agent.title,
-              status: timeline.agent.status,
+              title: timelineAgent.title,
+              status: timelineAgent.status,
               entries: timeline.entries,
               fallbackLocale: locale,
             })
           : buildContextualStarterPrompts({
-              title: timeline.agent.title,
-              status: timeline.agent.status,
+              title: timelineAgent.title,
+              status: timelineAgent.status,
               entries: timeline.entries,
               fallbackLocale: locale,
             });
@@ -1165,7 +1205,10 @@ export default function contribute(server: PluginServerContext) {
         cacheKey,
         modelId: null,
       };
-    } catch {
+    } catch (error) {
+      if (target === "main_chat") {
+        throw error;
+      }
       return emptyFallback();
     }
   };
@@ -1203,15 +1246,40 @@ export default function contribute(server: PluginServerContext) {
       return;
     }
 
-    void resolveStarterSuggestionsForAgent({
-      agentId: agent.id,
-      workspaceId: agent.workspaceId ?? undefined,
-      locale: "en",
-      target: "main_chat",
-      mode: "ai",
-      forceRefresh: false,
-      paseo,
-    }).catch(() => {});
+    void (async () => {
+      try {
+        const first = await resolveStarterSuggestionsForAgent({
+          agentId: agent.id,
+          workspaceId: agent.workspaceId ?? undefined,
+          locale: "en",
+          target: "main_chat",
+          mode: "ai",
+          forceRefresh: false,
+          forceSettled: true,
+          paseo,
+        });
+        // If `agent.turn.after` fired a beat before the final assistant item flushed to the timeline,
+        // retry once briefly so the pre-warm cache catches the settled turn.
+        if (first.source === "default" && first.starters.length === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          await resolveStarterSuggestionsForAgent({
+            agentId: agent.id,
+            workspaceId: agent.workspaceId ?? undefined,
+            locale: "en",
+            target: "main_chat",
+            mode: "ai",
+            forceRefresh: false,
+            forceSettled: true,
+            paseo,
+          });
+        }
+      } catch (error) {
+        console.warn(
+          `[BetterSidechat] Pre-warm next prompts failed for ${agent.id}:`,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    })();
   });
 
   server.addHook("workspace.archive.after", async ({ workspace }, { paseo }) => {

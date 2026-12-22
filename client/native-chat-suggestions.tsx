@@ -23,7 +23,10 @@ import {
   type MainChatNextPromptAction,
   type MainChatNextPromptStyle,
 } from "../shared/settings";
-import type { StarterPromptItem } from "../shared/starters";
+import {
+  isLikelyPopulatedAgentSession,
+  type StarterPromptItem,
+} from "../shared/starters";
 import {
   subscribeMainChatNextPromptActionPreference,
   subscribeMainChatNextPromptsPreference,
@@ -42,6 +45,40 @@ export interface NativeChatFooterItemProps extends PluginHostProps {
   openScreen?: (input: PluginOpenScreenInput) => void;
 }
 
+interface StickySuggestionEntry {
+  starters: StarterPromptItem[];
+  cacheKey: string | null;
+}
+
+/**
+ * Module-scoped LRU cache keyed by `${hostId}:${agentId}:${starterModelMode}`.
+ * Keeps the last valid suggestions visible across benign `agent.updatedAt` bumps (e.g.
+ * subagent completion, attention clearing, metadata updates, or tab switching/remounts) and
+ * transient VPS RPC blips; cleared immediately when the main agent starts a new `running` turn.
+ */
+const stickyNextPromptsCache = new Map<string, StickySuggestionEntry>();
+
+function rememberStickySuggestions(key: string, entry: StickySuggestionEntry): void {
+  if (stickyNextPromptsCache.has(key)) {
+    stickyNextPromptsCache.delete(key);
+  }
+  stickyNextPromptsCache.set(key, entry);
+  while (stickyNextPromptsCache.size > 40) {
+    const oldest = stickyNextPromptsCache.keys().next().value;
+    if (oldest === undefined) break;
+    stickyNextPromptsCache.delete(oldest);
+  }
+}
+
+function clearStickySuggestionsForAgent(hostId: string, agentId: string): void {
+  const prefix = `${hostId}:${agentId}:`;
+  for (const key of [...stickyNextPromptsCache.keys()]) {
+    if (key.startsWith(prefix)) {
+      stickyNextPromptsCache.delete(key);
+    }
+  }
+}
+
 /**
  * Renders contextual "Next Suggest Prompts" for Paseo's native Chat via `client.addChatFooterItem`:
  *
@@ -51,7 +88,8 @@ export interface NativeChatFooterItemProps extends PluginHostProps {
  *   - `list`: Renders clickable rows below the latest reply (primary click sends or fills per
  *     settings; trailing icon performs the alternate action).
  *   - `both`: Shows both surfaces in sync (with a `Tab` badge marking the active ghost item).
- * - Hidden while the agent is running, waiting on permissions, on empty chats, or when disabled.
+ * - Preserves last valid suggestions across benign `updatedAt` updates / transient errors and
+ *   keeps a single stable DOM anchor so the inline ghost overlay never detaches unexpectedly.
  */
 export function NativeChatSuggestionsFooter({
   theme,
@@ -137,9 +175,14 @@ export function NativeChatSuggestionsFooter({
   const mainComposer = composers[0] ?? null;
   const callStarterSuggestions = useRpc(starterSuggestionsRpc);
 
+  const stickyKey = `${host.id}:${agentId}:${prefs.starterModelMode}`;
+  const [stickyEntry, setStickyEntry] = useState<StickySuggestionEntry | null>(
+    () => stickyNextPromptsCache.get(stickyKey) ?? null,
+  );
+
   const prevStatusRef = useRef<string | undefined>(agent?.status);
   const [turnSettleEpoch, setTurnSettleEpoch] = useState(0);
-  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+  const [dismissedTurnKey, setDismissedTurnKey] = useState<string | null>(null);
   const [filledItemId, setFilledItemId] = useState<string | null>(null);
   const [sendingItemId, setSendingItemId] = useState<string | null>(null);
   const [activeGhostIndex, setActiveGhostIndex] = useState(0);
@@ -151,7 +194,11 @@ export function NativeChatSuggestionsFooter({
   const [refreshing, setRefreshing] = useState(false);
 
   useEffect(() => {
-    setDismissedKey(null);
+    setStickyEntry(stickyNextPromptsCache.get(stickyKey) ?? null);
+  }, [stickyKey]);
+
+  useEffect(() => {
+    setDismissedTurnKey(null);
     setFilledItemId(null);
     setSendingItemId(null);
     setActiveGhostIndex(0);
@@ -161,18 +208,22 @@ export function NativeChatSuggestionsFooter({
 
   useEffect(() => {
     const nextStatus = agent?.status;
-    if (prevStatusRef.current === "running" && nextStatus === "idle") {
+    if (nextStatus === "running") {
+      clearStickySuggestionsForAgent(host.id, agentId);
+      setStickyEntry(null);
+      setSendingItemId(null);
+      setManualOverride(null);
+      setFilledItemId(null);
+    } else if (prevStatusRef.current === "running" && nextStatus === "idle") {
       setTurnSettleEpoch((n) => n + 1);
-      setDismissedKey(null);
+      setDismissedTurnKey(null);
       setFilledItemId(null);
       setSendingItemId(null);
       setActiveGhostIndex(0);
       setManualOverride(null);
-    } else if (nextStatus === "running") {
-      setSendingItemId(null);
     }
     prevStatusRef.current = nextStatus;
-  }, [agent?.status]);
+  }, [agent?.status, host.id, agentId]);
 
   const isEligibleMainAgent = Boolean(
     featureEnabled &&
@@ -183,6 +234,8 @@ export function NativeChatSuggestionsFooter({
       agent.attentionReason !== "permission",
   );
 
+  const turnDismissKey = `${agentId}:${turnSettleEpoch}`;
+  const isDismissedForTurn = dismissedTurnKey === turnDismissKey;
   const settledStamp = isEligibleMainAgent
     ? `${turnSettleEpoch}:${agent?.updatedAt ?? ""}:${prefs.starterModelMode}`
     : "";
@@ -197,8 +250,11 @@ export function NativeChatSuggestionsFooter({
       locale,
       requestedMode,
     ] as const,
-    enabled: isEligibleMainAgent && dismissedKey !== settledStamp,
-    staleTime: 5 * 60_000,
+    enabled: isEligibleMainAgent && !isDismissedForTurn,
+    retry: 2,
+    retryDelay: (attemptIndex) => Math.min(4_000, 1_000 * 2 ** attemptIndex),
+    staleTime: (query) =>
+      query.state.data?.source === "default" ? 10_000 : 5 * 60_000,
     queryFn: () =>
       callStarterSuggestions({
         agentId,
@@ -211,7 +267,36 @@ export function NativeChatSuggestionsFooter({
       }),
   });
 
-  const activeCacheKey = suggestionsQuery.data?.cacheKey ?? null;
+  // Persist every valid non-default suggestion response in the sticky cache so benign
+  // `agent.updatedAt` bumps or transient network errors never wipe visible suggestions.
+  useEffect(() => {
+    const data = suggestionsQuery.data;
+    if (!data) return;
+    if (data.source !== "default" && data.starters.length > 0) {
+      const next: StickySuggestionEntry = {
+        starters: data.starters,
+        cacheKey: data.cacheKey ?? null,
+      };
+      rememberStickySuggestions(stickyKey, next);
+      setStickyEntry((prev) => {
+        if (
+          prev &&
+          prev.cacheKey === next.cacheKey &&
+          prev.starters.length === next.starters.length &&
+          prev.starters.every((s, idx) => s.prompt === next.starters[idx]?.prompt)
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    } else if (data.source === "default" && data.starters.length === 0) {
+      // Server confirmed the session truly has no assistant messages yet.
+      clearStickySuggestionsForAgent(host.id, agentId);
+      setStickyEntry(null);
+    }
+  }, [suggestionsQuery.data, stickyKey, host.id, agentId]);
+
+  const activeCacheKey = suggestionsQuery.data?.cacheKey ?? stickyEntry?.cacheKey ?? null;
 
   const handleRefresh = useCallback(async () => {
     if (!isEligibleMainAgent || refreshing || sendingItemId) return;
@@ -229,9 +314,15 @@ export function NativeChatSuggestionsFooter({
         forceRefresh: true,
       });
       if (refreshed.starters.length > 0) {
+        const nextEntry: StickySuggestionEntry = {
+          starters: refreshed.starters,
+          cacheKey: refreshed.cacheKey ?? activeCacheKey,
+        };
+        rememberStickySuggestions(stickyKey, nextEntry);
+        setStickyEntry(nextEntry);
         setManualOverride({
           agentId,
-          cacheKey: refreshed.cacheKey ?? activeCacheKey,
+          cacheKey: nextEntry.cacheKey,
           starters: refreshed.starters,
         });
       }
@@ -251,6 +342,7 @@ export function NativeChatSuggestionsFooter({
     locale,
     requestedMode,
     activeCacheKey,
+    stickyKey,
   ]);
 
   const handleFillComposer = useCallback(
@@ -303,8 +395,12 @@ export function NativeChatSuggestionsFooter({
     ) {
       return suggestionsQuery.data.starters;
     }
+    // Keep last known valid suggestions during benign `updatedAt` refetches or transient errors.
+    if (stickyEntry && stickyEntry.starters.length > 0) {
+      return stickyEntry.starters;
+    }
     return [];
-  }, [manualOverride, agentId, activeCacheKey, suggestionsQuery.data]);
+  }, [manualOverride, agentId, activeCacheKey, suggestionsQuery.data, stickyEntry]);
 
   const safeGhostIndex = items.length > 0 ? activeGhostIndex % items.length : 0;
   const activeGhostItem = items[safeGhostIndex] ?? null;
@@ -312,14 +408,35 @@ export function NativeChatSuggestionsFooter({
   const isLoading =
     refreshing ||
     (isEligibleMainAgent &&
-      dismissedKey !== settledStamp &&
+      !isDismissedForTurn &&
       (suggestionsQuery.isLoading || suggestionsQuery.isFetching));
+
+  const isPopulatedSession = isLikelyPopulatedAgentSession(agent);
+
+  // Only show skeletons when refreshing manually OR when we have no visible items yet on a
+  // populated/just-settled conversation. Never flash skeletons when sticky items are already
+  // visible during a benign `updatedAt` background check, or on a brand-new empty chat.
+  const showLoadingSkeleton = Boolean(
+    isEligibleMainAgent &&
+      !isDismissedForTurn &&
+      isLoading &&
+      (refreshing || (items.length === 0 && (turnSettleEpoch > 0 || isPopulatedSession))),
+  );
+
+  const showRetryHeader = Boolean(
+    isEligibleMainAgent &&
+      !isDismissedForTurn &&
+      !isLoading &&
+      items.length === 0 &&
+      suggestionsQuery.isError &&
+      isPopulatedSession,
+  );
 
   const ghostEnabled = Boolean(
     showInlineGhost &&
       isEligibleMainAgent &&
-      dismissedKey !== settledStamp &&
-      !isLoading &&
+      !isDismissedForTurn &&
+      !refreshing &&
       !sendingItemId &&
       activeGhostItem,
   );
@@ -351,55 +468,46 @@ export function NativeChatSuggestionsFooter({
     onCycle: handleCycleGhost,
   });
 
-  // Only show loading skeletons after a live turn just finished (`turnSettleEpoch > 0`) or
-  // when the user explicitly clicked Refresh — avoids flashing skeletons on brand-new empty chats.
-  const showLoadingSkeleton = Boolean(
-    isLoading && (refreshing || turnSettleEpoch > 0 || items.length > 0),
-  );
-
-  if (!isEligibleMainAgent || dismissedKey === settledStamp) {
+  if (!featureEnabled) {
     return null;
   }
 
-  // Inline-only mode: render an invisible zero-height DOM anchor so the ghost-text hook can
-  // scope strictly to this chat pane's native `<textarea>` without taking timeline space.
-  if (!showFooterList) {
-    return (
-      <View
-        ref={setAnchorNode}
-        pointerEvents="none"
-        style={{ width: 0, height: 0, overflow: "hidden" }}
-      />
-    );
-  }
-
-  // Empty chat (no assistant reply yet) or failed with no suggestions: keep native chat clean.
-  if (!showLoadingSkeleton && items.length === 0) {
-    return (
-      <View
-        ref={setAnchorNode}
-        pointerEvents="none"
-        style={{ width: 0, height: 0, overflow: "hidden" }}
-      />
-    );
-  }
+  const shouldRenderVisibleList = Boolean(
+    isEligibleMainAgent &&
+      !isDismissedForTurn &&
+      showFooterList &&
+      (showLoadingSkeleton || items.length > 0 || showRetryHeader),
+  );
 
   const compact = layout.compact;
   const labelFontSize = Math.max(11, appearance.uiBaseFontSize - 1);
   const itemFontSize = Math.max(12, appearance.uiBaseFontSize);
   const defaultSends = clickAction === "send";
 
+  // Always render ONE stable root `<View ref={setAnchorNode}>` across hidden/loading/visible
+  // states so the scoped DOM anchor for inline ghost text never unmounts during state transitions.
   return (
     <View
       ref={setAnchorNode}
-      style={{
-        width: "100%",
-        marginTop: 10,
-        marginBottom: 4,
-        gap: 6,
-      }}
+      pointerEvents={shouldRenderVisibleList ? "auto" : "none"}
+      style={
+        shouldRenderVisibleList
+          ? {
+              width: "100%",
+              marginTop: 10,
+              marginBottom: 4,
+              gap: 6,
+            }
+          : {
+              width: 0,
+              height: 0,
+              overflow: "hidden",
+            }
+      }
     >
-      {/* Compact Header Row */}
+      {shouldRenderVisibleList ? (
+        <>
+          {/* Compact Header Row */}
       <View
         style={{
           flexDirection: "row",
@@ -455,7 +563,7 @@ export function NativeChatSuggestionsFooter({
             accessibilityRole="button"
             accessibilityLabel={t("mainNextPromptsDismiss")}
             disabled={Boolean(sendingItemId)}
-            onPress={() => setDismissedKey(settledStamp)}
+            onPress={() => setDismissedTurnKey(turnDismissKey)}
             style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
               {
                 width: 24,
@@ -475,206 +583,210 @@ export function NativeChatSuggestionsFooter({
       </View>
 
       {/* Suggestion Items (steady-height skeleton while generating, split primary + secondary buttons once ready) */}
-      <View style={{ gap: 6 }}>
-        {showLoadingSkeleton
-          ? [0, 1, 2].map((idx) => (
-              <View
-                key={`next-prompt-skeleton-${idx}`}
-                style={{
-                  minHeight: compact ? 40 : 34,
-                  paddingHorizontal: 11,
-                  paddingVertical: 7,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: colors.surface1,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 8,
-                  opacity: 0.72,
-                }}
-              >
+      {showLoadingSkeleton || items.length > 0 ? (
+        <View style={{ gap: 6 }}>
+          {showLoadingSkeleton
+            ? [0, 1, 2].map((idx) => (
                 <View
-                  style={{
-                    width: 13,
-                    height: 13,
-                    borderRadius: 4,
-                    backgroundColor: colors.surface2,
-                  }}
-                />
-                <View
-                  style={{
-                    height: 10,
-                    width: `${68 - idx * 10}%`,
-                    borderRadius: 5,
-                    backgroundColor: colors.surface2,
-                  }}
-                />
-              </View>
-            ))
-          : items.map((item, idx) => {
-              const isFilled = filledItemId === item.id;
-              const isSendingThis = sendingItemId === item.id;
-              const isGhostTarget = showInlineGhost && idx === safeGhostIndex;
-              const rowDisabled = Boolean(sendingItemId);
-
-              return (
-                <View
-                  key={item.id}
+                  key={`next-prompt-skeleton-${idx}`}
                   style={{
                     minHeight: compact ? 40 : 34,
+                    paddingHorizontal: 11,
+                    paddingVertical: 7,
                     borderRadius: 8,
                     borderWidth: 1,
-                    borderColor:
-                      isFilled || isSendingThis ? palette.accentSoftBorder : colors.border,
+                    borderColor: colors.border,
                     backgroundColor: colors.surface1,
                     flexDirection: "row",
                     alignItems: "center",
-                    overflow: "hidden",
-                    opacity: rowDisabled && !isSendingThis ? 0.55 : 1,
+                    gap: 8,
+                    opacity: 0.72,
                   }}
                 >
-                  {/* Primary action area (click row to Send or Fill per setting) */}
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={item.title}
-                    accessibilityHint={
-                      defaultSends ? t("mainNextPromptSendHint") : t("mainNextPromptFillHint")
-                    }
-                    disabled={rowDisabled}
-                    onPress={() => {
-                      if (defaultSends) {
-                        void handleSendPrompt(item);
-                      } else {
-                        handleFillComposer(item);
-                      }
-                    }}
-                    style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                      {
-                        flex: 1,
-                        minWidth: 0,
-                        minHeight: compact ? 38 : 32,
-                        paddingLeft: 11,
-                        paddingRight: 8,
-                        paddingVertical: 7,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 8,
-                        backgroundColor: pressed || hovered ? colors.surface2 : "transparent",
-                      },
-                      !rowDisabled ? pointerCursorStyle : undefined,
-                    ]}
-                  >
-                    {isSendingThis ? (
-                      <Spinner size={13} color={colors.accent} label={item.title} />
-                    ) : (
-                      <Icon name={item.icon} size={13} color={colors.accent} />
-                    )}
-                    <Text
-                      numberOfLines={2}
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        fontSize: itemFontSize,
-                        lineHeight: Math.round(itemFontSize * 1.38),
-                        color: colors.foreground,
-                      }}
-                    >
-                      {item.title}
-                    </Text>
-                    {isGhostTarget && !compact ? (
-                      <View
-                        style={{
-                          paddingHorizontal: 5,
-                          paddingVertical: 1,
-                          borderRadius: 4,
-                          borderWidth: 1,
-                          borderColor: colors.border,
-                          backgroundColor: colors.surface2,
-                        }}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 10,
-                            fontWeight: "500",
-                            color: colors.foregroundMuted,
-                          }}
-                        >
-                          Tab
-                        </Text>
-                      </View>
-                    ) : null}
-                    <Icon
-                      name={
-                        defaultSends
-                          ? "ArrowUpRight"
-                          : isFilled
-                            ? "Check"
-                            : "CornerDownLeft"
-                      }
-                      size={12}
-                      color={
-                        !defaultSends && isFilled ? colors.accent : colors.foregroundMuted
-                      }
-                    />
-                  </Pressable>
-
-                  {/* Trailing secondary icon button (performs opposite action: Fill when default is Send, or Send when default is Fill) */}
                   <View
                     style={{
-                      width: 1,
-                      alignSelf: "stretch",
-                      marginVertical: 6,
-                      backgroundColor: colors.border,
+                      width: 13,
+                      height: 13,
+                      borderRadius: 4,
+                      backgroundColor: colors.surface2,
                     }}
                   />
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={
-                      defaultSends
-                        ? t("mainNextPromptFillAction")
-                        : t("mainNextPromptSendAction")
-                    }
-                    accessibilityHint={
-                      defaultSends ? t("mainNextPromptFillHint") : t("mainNextPromptSendHint")
-                    }
-                    disabled={rowDisabled}
-                    onPress={() => {
-                      if (defaultSends) {
-                        handleFillComposer(item);
-                      } else {
-                        void handleSendPrompt(item);
-                      }
+                  <View
+                    style={{
+                      height: 10,
+                      width: `${68 - idx * 10}%`,
+                      borderRadius: 5,
+                      backgroundColor: colors.surface2,
                     }}
-                    style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                      {
-                        width: compact ? 38 : 32,
-                        alignSelf: "stretch",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        backgroundColor: pressed || hovered ? colors.surface2 : "transparent",
-                      },
-                      !rowDisabled ? pointerCursorStyle : undefined,
-                    ]}
-                  >
-                    <Icon
-                      name={
-                        defaultSends
-                          ? isFilled
-                            ? "Check"
-                            : "Pencil"
-                          : "ArrowUp"
-                      }
-                      size={12}
-                      color={
-                        defaultSends && isFilled ? colors.accent : colors.foregroundMuted
-                      }
-                    />
-                  </Pressable>
+                  />
                 </View>
-              );
-            })}
-      </View>
+              ))
+            : items.map((item, idx) => {
+                const isFilled = filledItemId === item.id;
+                const isSendingThis = sendingItemId === item.id;
+                const isGhostTarget = showInlineGhost && idx === safeGhostIndex;
+                const rowDisabled = Boolean(sendingItemId);
+
+                return (
+                  <View
+                    key={item.id}
+                    style={{
+                      minHeight: compact ? 40 : 34,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor:
+                        isFilled || isSendingThis ? palette.accentSoftBorder : colors.border,
+                      backgroundColor: colors.surface1,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      overflow: "hidden",
+                      opacity: rowDisabled && !isSendingThis ? 0.55 : 1,
+                    }}
+                  >
+                    {/* Primary action area (click row to Send or Fill per setting) */}
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={item.title}
+                      accessibilityHint={
+                        defaultSends ? t("mainNextPromptSendHint") : t("mainNextPromptFillHint")
+                      }
+                      disabled={rowDisabled}
+                      onPress={() => {
+                        if (defaultSends) {
+                          void handleSendPrompt(item);
+                        } else {
+                          handleFillComposer(item);
+                        }
+                      }}
+                      style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+                        {
+                          flex: 1,
+                          minWidth: 0,
+                          minHeight: compact ? 38 : 32,
+                          paddingLeft: 11,
+                          paddingRight: 8,
+                          paddingVertical: 7,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 8,
+                          backgroundColor: pressed || hovered ? colors.surface2 : "transparent",
+                        },
+                        !rowDisabled ? pointerCursorStyle : undefined,
+                      ]}
+                    >
+                      {isSendingThis ? (
+                        <Spinner size={13} color={colors.accent} label={item.title} />
+                      ) : (
+                        <Icon name={item.icon} size={13} color={colors.accent} />
+                      )}
+                      <Text
+                        numberOfLines={2}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          fontSize: itemFontSize,
+                          lineHeight: Math.round(itemFontSize * 1.38),
+                          color: colors.foreground,
+                        }}
+                      >
+                        {item.title}
+                      </Text>
+                      {isGhostTarget && !compact ? (
+                        <View
+                          style={{
+                            paddingHorizontal: 5,
+                            paddingVertical: 1,
+                            borderRadius: 4,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            backgroundColor: colors.surface2,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 10,
+                              fontWeight: "500",
+                              color: colors.foregroundMuted,
+                            }}
+                          >
+                            Tab
+                          </Text>
+                        </View>
+                      ) : null}
+                      <Icon
+                        name={
+                          defaultSends
+                            ? "ArrowUpRight"
+                            : isFilled
+                              ? "Check"
+                              : "CornerDownLeft"
+                        }
+                        size={12}
+                        color={
+                          !defaultSends && isFilled ? colors.accent : colors.foregroundMuted
+                        }
+                      />
+                    </Pressable>
+
+                    {/* Trailing secondary icon button (performs opposite action: Fill when default is Send, or Send when default is Fill) */}
+                    <View
+                      style={{
+                        width: 1,
+                        alignSelf: "stretch",
+                        marginVertical: 6,
+                        backgroundColor: colors.border,
+                      }}
+                    />
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        defaultSends
+                          ? t("mainNextPromptFillAction")
+                          : t("mainNextPromptSendAction")
+                      }
+                      accessibilityHint={
+                        defaultSends ? t("mainNextPromptFillHint") : t("mainNextPromptSendHint")
+                      }
+                      disabled={rowDisabled}
+                      onPress={() => {
+                        if (defaultSends) {
+                          handleFillComposer(item);
+                        } else {
+                          void handleSendPrompt(item);
+                        }
+                      }}
+                      style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+                        {
+                          width: compact ? 38 : 32,
+                          alignSelf: "stretch",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          backgroundColor: pressed || hovered ? colors.surface2 : "transparent",
+                        },
+                        !rowDisabled ? pointerCursorStyle : undefined,
+                      ]}
+                    >
+                      <Icon
+                        name={
+                          defaultSends
+                            ? isFilled
+                              ? "Check"
+                              : "Pencil"
+                            : "ArrowUp"
+                        }
+                        size={12}
+                        color={
+                          defaultSends && isFilled ? colors.accent : colors.foregroundMuted
+                        }
+                      />
+                    </Pressable>
+                  </View>
+                );
+              })}
+        </View>
+      ) : null}
+        </>
+      ) : null}
     </View>
   );
 }

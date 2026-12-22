@@ -1194,6 +1194,46 @@ export function shouldAutoGenerateMainNextPrompts(input: {
 }
 
 /**
+ * Resolves the status passed into `computeMainStarterFingerprint`.
+ * When `forceSettled` is true (e.g. inside `agent.turn.after` where `outcome.kind === "completed"`),
+ * always normalize to `"idle"` so background pre-warming writes the exact same cache key that the
+ * native chat footer reads once the agent snapshot settles to `"idle"`.
+ */
+export function resolveEffectiveFingerprintStatus(
+  status: string | undefined,
+  forceSettled?: boolean,
+): string | undefined {
+  return forceSettled ? "idle" : status;
+}
+
+/**
+ * Heuristic to distinguish an existing conversation (which already has a title or activity after
+ * creation) from a brand-new empty chat, so returning to a past session can show a loading
+ * skeleton while regenerating without flashing skeletons on brand-new empty chats.
+ */
+export function isLikelyPopulatedAgentSession(
+  agent:
+    | {
+        title?: string | null;
+        createdAt?: string | null;
+        updatedAt?: string | null;
+        lastActivityAt?: string | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!agent) return false;
+  if (typeof agent.title === "string" && agent.title.trim().length > 0) return true;
+  if (agent.createdAt && agent.lastActivityAt && agent.lastActivityAt !== agent.createdAt) {
+    return true;
+  }
+  if (agent.createdAt && agent.updatedAt && agent.updatedAt !== agent.createdAt) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Builds a recency-weighted context payload specifically for starter generation:
  * - ~85% of the token budget is dedicated to the LATEST main turn (preserving BOTH the top
  *   and the full closing paragraphs/bullets of the latest assistant message!).

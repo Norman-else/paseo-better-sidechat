@@ -8,7 +8,9 @@ import {
   buildRecencyWeightedStarterDigest,
   computeMainStarterFingerprint,
   detectConversationLanguage,
+  isLikelyPopulatedAgentSession,
   parseAiStarterResponse,
+  resolveEffectiveFingerprintStatus,
   resolveStarterHelperSafetyConfig,
   shouldAutoGenerateMainNextPrompts,
   shouldUseAiStarters,
@@ -639,4 +641,64 @@ test("sidechatSettings v7 migration defaults showMainChatNextPrompts=true, style
   assert.equal(migratedExplicit?.showMainChatNextPrompts, false);
   assert.equal(migratedExplicit?.mainChatNextPromptStyle, "inline");
   assert.equal(migratedExplicit?.mainChatNextPromptAction, "fill");
+});
+
+test("resolveEffectiveFingerprintStatus normalizes running->idle when forceSettled so turn-after cache hits", () => {
+  const entries: TimelineEntryLike[] = [
+    { item: { type: "user_message", id: "u1", text: "第一课" } },
+    { item: { type: "assistant_message", id: "a1", text: "第一课内容" } },
+    { item: { type: "user_message", id: "u2", text: "第二课" } },
+    { item: { type: "assistant_message", id: "a2", text: "第二课内容：历史压缩" } },
+  ];
+
+  // Without forceSettled, a stale "running" status would hash prevAssistant instead of lastAssistant.
+  const staleRunningFp = computeMainStarterFingerprint(
+    "agent-1",
+    resolveEffectiveFingerprintStatus("running", false),
+    entries,
+  );
+  const prewarmSettledFp = computeMainStarterFingerprint(
+    "agent-1",
+    resolveEffectiveFingerprintStatus("running", true),
+    entries,
+  );
+  const clientIdleFp = computeMainStarterFingerprint(
+    "agent-1",
+    resolveEffectiveFingerprintStatus("idle", true),
+    entries,
+  );
+
+  assert.notEqual(staleRunningFp, clientIdleFp);
+  assert.equal(prewarmSettledFp, clientIdleFp);
+});
+
+test("isLikelyPopulatedAgentSession distinguishes past conversations from brand-new empty chats", () => {
+  assert.equal(isLikelyPopulatedAgentSession(null), false);
+  assert.equal(
+    isLikelyPopulatedAgentSession({
+      title: null,
+      createdAt: "2026-12-22T01:00:00Z",
+      updatedAt: "2026-12-22T01:00:00Z",
+      lastActivityAt: "2026-12-22T01:00:00Z",
+    }),
+    false,
+  );
+  assert.equal(
+    isLikelyPopulatedAgentSession({
+      title: "Learn OpenAI Agents SDK basics",
+      createdAt: "2026-12-22T01:00:00Z",
+      updatedAt: "2026-12-22T01:00:00Z",
+      lastActivityAt: "2026-12-22T01:00:00Z",
+    }),
+    true,
+  );
+  assert.equal(
+    isLikelyPopulatedAgentSession({
+      title: null,
+      createdAt: "2026-12-22T01:00:00Z",
+      updatedAt: "2026-12-22T01:05:00Z",
+      lastActivityAt: "2026-12-22T01:05:00Z",
+    }),
+    true,
+  );
 });
