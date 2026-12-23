@@ -1,6 +1,7 @@
 import type { PluginHostProps, PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import {
   useAgent,
+  useAgents,
   useComposers,
   usePaseo,
   useRpc,
@@ -11,6 +12,11 @@ import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
+import {
+  hasActiveMainAgentWork,
+  isActiveForegroundChildSubagent,
+  type AgentWorkSnapshotLike,
+} from "../shared/active-work";
 import { deriveSidechatPalette } from "../shared/appearance";
 import { starterSuggestionsRpc } from "../shared/contracts";
 import {
@@ -28,6 +34,7 @@ import {
   stripInlineMarkdownFormatting,
   type StarterPromptItem,
 } from "../shared/starters";
+import { useAgentActiveWork } from "./active-work";
 import {
   subscribeMainChatNextPromptActionPreference,
   subscribeMainChatNextPromptsPreference,
@@ -172,16 +179,31 @@ export function NativeChatSuggestionsFooter({
 
   const agent = useAgent(agentId);
   const workspace = useWorkspace(agent?.workspaceId ?? "");
+  const activeChildSubagentRefs = useAgents({
+    hosts: [host.id],
+    where: (a) => isActiveForegroundChildSubagent(a as AgentWorkSnapshotLike, agentId),
+  });
+  const trackedWork = useAgentActiveWork(agentId);
   const composers = useComposers({ agentId });
   const mainComposer = composers[0] ?? null;
   const callStarterSuggestions = useRpc(starterSuggestionsRpc);
+
+  const isMainAgentBusy = Boolean(
+    agent &&
+      hasActiveMainAgentWork({
+        agentId,
+        agent: agent as AgentWorkSnapshotLike,
+        activeChildSubagentCount: activeChildSubagentRefs.length,
+        trackerSummary: trackedWork,
+      }),
+  );
 
   const stickyKey = `${host.id}:${agentId}:${prefs.starterModelMode}`;
   const [stickyEntry, setStickyEntry] = useState<StickySuggestionEntry | null>(
     () => stickyNextPromptsCache.get(stickyKey) ?? null,
   );
 
-  const prevStatusRef = useRef<string | undefined>(agent?.status);
+  const prevBusyRef = useRef<boolean>(isMainAgentBusy);
   const [turnSettleEpoch, setTurnSettleEpoch] = useState(0);
   const [dismissedTurnKey, setDismissedTurnKey] = useState<string | null>(null);
   const [filledItemId, setFilledItemId] = useState<string | null>(null);
@@ -204,18 +226,17 @@ export function NativeChatSuggestionsFooter({
     setSendingItemId(null);
     setActiveGhostIndex(0);
     setManualOverride(null);
-    prevStatusRef.current = agent?.status;
+    prevBusyRef.current = isMainAgentBusy;
   }, [agentId]);
 
   useEffect(() => {
-    const nextStatus = agent?.status;
-    if (nextStatus === "running") {
+    if (isMainAgentBusy) {
       clearStickySuggestionsForAgent(host.id, agentId);
       setStickyEntry(null);
       setSendingItemId(null);
       setManualOverride(null);
       setFilledItemId(null);
-    } else if (prevStatusRef.current === "running" && nextStatus === "idle") {
+    } else if (prevBusyRef.current && agent?.status === "idle") {
       setTurnSettleEpoch((n) => n + 1);
       setDismissedTurnKey(null);
       setFilledItemId(null);
@@ -223,8 +244,8 @@ export function NativeChatSuggestionsFooter({
       setActiveGhostIndex(0);
       setManualOverride(null);
     }
-    prevStatusRef.current = nextStatus;
-  }, [agent?.status, host.id, agentId]);
+    prevBusyRef.current = isMainAgentBusy;
+  }, [isMainAgentBusy, agent?.status, host.id, agentId]);
 
   const isEligibleMainAgent = Boolean(
     featureEnabled &&
@@ -232,7 +253,7 @@ export function NativeChatSuggestionsFooter({
       !agent.background &&
       agent.labels?.["paseo-better-sidechat"] !== "1" &&
       agent.status === "idle" &&
-      agent.attentionReason !== "permission",
+      !isMainAgentBusy,
   );
 
   const turnDismissKey = `${agentId}:${turnSettleEpoch}`;
@@ -254,8 +275,13 @@ export function NativeChatSuggestionsFooter({
     enabled: isEligibleMainAgent && !isDismissedForTurn,
     retry: 2,
     retryDelay: (attemptIndex) => Math.min(4_000, 1_000 * 2 ** attemptIndex),
+    refetchInterval: (query) => (query.state.data?.deferred ? 3_000 : false),
     staleTime: (query) =>
-      query.state.data?.source === "default" ? 10_000 : 5 * 60_000,
+      query.state.data?.deferred
+        ? 2_000
+        : query.state.data?.source === "default"
+          ? 10_000
+          : 5 * 60_000,
     queryFn: () =>
       callStarterSuggestions({
         agentId,
@@ -407,17 +433,20 @@ export function NativeChatSuggestionsFooter({
   const safeGhostIndex = items.length > 0 ? activeGhostIndex % items.length : 0;
   const activeGhostItem = items[safeGhostIndex] ?? null;
 
+  const isDeferredByServer = Boolean(suggestionsQuery.data?.deferred);
   const isLoading =
     refreshing ||
     (isEligibleMainAgent &&
       !isDismissedForTurn &&
+      !isDeferredByServer &&
       (suggestionsQuery.isLoading || suggestionsQuery.isFetching));
 
   const isPopulatedSession = isLikelyPopulatedAgentSession(agent);
 
   // Only show skeletons when refreshing manually OR when we have no visible items yet on a
   // populated/just-settled conversation. Never flash skeletons when sticky items are already
-  // visible during a benign `updatedAt` background check, or on a brand-new empty chat.
+  // visible during a benign `updatedAt` background check, when the server deferred generation
+  // due to active subagents/background work, or on a brand-new empty chat.
   const showLoadingSkeleton = Boolean(
     isEligibleMainAgent &&
       !isDismissedForTurn &&

@@ -6,6 +6,10 @@ import type {
   PluginWorkspaceCommandContext,
 } from "@getpaseo/plugin/client";
 import type { ComponentType } from "react";
+import {
+  clearClientActiveWork,
+  handleClientSessionWorkEvent,
+} from "./client/active-work";
 import { setHostPluginClientCapabilities } from "./client/external-timeline-plugins";
 import {
   enqueueSidechatHandoff,
@@ -306,9 +310,31 @@ export default function contribute(client: PluginClientContext) {
       }
     });
 
+  let workEventsRelease: (() => Promise<void>) | null = null;
+  if (typeof client.paseo.observeEvents === "function") {
+    try {
+      const workSub = client.paseo.observeEvents(
+        ["agent.provider_subagents.update", "agent.background_work.update"],
+        { signal: lifetime.signal },
+      );
+      workSub.subscribe({
+        snapshot: () => {},
+        update: (message) => {
+          handleClientSessionWorkEvent(message);
+        },
+      });
+      workEventsRelease = () => workSub.release().catch(() => {});
+    } catch {
+      // Older hosts without explicit event subscriptions still use snapshot backgroundWork + child agents.
+    }
+  }
+
   return () => {
     setHostPluginClientCapabilities(null);
     lifetime.abort();
+    void workEventsRelease?.();
+    workEventsRelease = null;
+    clearClientActiveWork();
     unsubPillPref();
     knownAgents.clear();
     clearPills();

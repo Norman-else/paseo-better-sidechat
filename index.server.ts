@@ -5,6 +5,11 @@ import { execCommand, type PluginServerContext } from "@getpaseo/plugin/server";
 import type { ProviderSnapshotEntry } from "@getpaseo/protocol/agent-types";
 
 type ServerPaseoApi = Parameters<Parameters<PluginServerContext["addHook"]>[1]>[1]["paseo"];
+import {
+  ActiveWorkTracker,
+  hasActiveMainAgentWork,
+  type AgentWorkSnapshotLike,
+} from "./shared/active-work";
 import { resolveEffectiveProviderMode, resolveProviderIconSvg } from "./shared/composer-controls";
 import {
   createThreadRpc,
@@ -438,6 +443,78 @@ export default function contribute(server: PluginServerContext) {
   type CachedStarterResult = { starters: StarterPromptItem[]; modelId: string | null };
   const aiStarterCache = new Map<string, CachedStarterResult>();
   const inFlightAiStarters = new Map<string, Promise<CachedStarterResult | null>>();
+  const activeWorkTracker = new ActiveWorkTracker();
+  let activeWorkObserverRelease: (() => Promise<void>) | null = null;
+  let activeWorkObserverAttached = false;
+
+  const ensureActiveWorkObserver = (paseo: ServerPaseoApi) => {
+    if (activeWorkObserverAttached) return;
+    if (typeof paseo.observeEvents !== "function") return;
+    activeWorkObserverAttached = true;
+    try {
+      const sub = paseo.observeEvents([
+        "agent.provider_subagents.update",
+        "agent.background_work.update",
+      ]);
+      sub.subscribe({
+        snapshot: () => {},
+        update: (message) => {
+          activeWorkTracker.handleSessionEvent(message);
+        },
+      });
+      activeWorkObserverRelease = () => sub.release().catch(() => {});
+    } catch {
+      activeWorkObserverAttached = false;
+    }
+  };
+
+  const checkMainAgentHasActiveWork = async (input: {
+    agentId: string;
+    timelineAgent: AgentWorkSnapshotLike;
+    timelineEntries: Parameters<typeof hasActiveMainAgentWork>[0]["timelineEntries"];
+    paseo: ServerPaseoApi;
+    ignoreOwnRunningStatus: boolean;
+  }): Promise<boolean> => {
+    const { agentId, timelineAgent, timelineEntries, paseo, ignoreOwnRunningStatus } = input;
+    const trackerSummary = activeWorkTracker.getSummary(agentId);
+
+    // Fast path: check live tracker, snapshot fields (`backgroundWork`, `waitingOn`,
+    // `nextTurnPending`, `activeTurn`), and unfinished latest-turn tool calls first.
+    if (
+      hasActiveMainAgentWork({
+        agentId,
+        agent: timelineAgent,
+        trackerSummary,
+        timelineEntries,
+        ignoreOwnRunningStatus,
+      })
+    ) {
+      return true;
+    }
+
+    // Thorough check: query live background work items and active Paseo child subagents.
+    const [bgItems, listedAgents] = await Promise.all([
+      paseo.agents
+        .ref(agentId)
+        .backgroundWork.list()
+        .catch(() => []),
+      paseo.agents.list().catch(() => null),
+    ]);
+
+    const childAgents: AgentWorkSnapshotLike[] = (listedAgents?.entries ?? [])
+      .map((entry) => entry.agent as AgentWorkSnapshotLike)
+      .filter((a) => a.parentAgentId === agentId);
+
+    return hasActiveMainAgentWork({
+      agentId,
+      agent: timelineAgent,
+      childAgents,
+      liveBackgroundWorkCount: bgItems.length,
+      trackerSummary: activeWorkTracker.getSummary(agentId),
+      timelineEntries,
+      ignoreOwnRunningStatus,
+    });
+  };
 
   const rememberAiStarters = (key: string, result: CachedStarterResult) => {
     if (aiStarterCache.has(key)) {
@@ -460,7 +537,10 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
-  server.handle(preferencesRpc, async () => readSettings());
+  server.handle(preferencesRpc, async (_input, { paseo }) => {
+    ensureActiveWorkObserver(paseo);
+    return readSettings();
+  });
 
   server.handle(listThreadsRpc, async ({ workspaceId, parentAgentId }, { paseo }) => {
     const stored = await store.list({ workspaceId, parentAgentId });
@@ -916,6 +996,7 @@ export default function contribute(server: PluginServerContext) {
     canRefineWithAi: boolean;
     cacheKey: string | null;
     modelId?: string | null;
+    deferred?: boolean;
   }> => {
     const {
       agentId,
@@ -928,12 +1009,14 @@ export default function contribute(server: PluginServerContext) {
       forceSettled,
       paseo,
     } = input;
-    const emptyFallback = () => ({
+    ensureActiveWorkObserver(paseo);
+    const emptyFallback = (deferred = false) => ({
       starters: target === "main_chat" ? [] : buildDefaultStarterPrompts(locale),
       source: "default" as const,
       canRefineWithAi: false,
       cacheKey: null,
       modelId: null,
+      ...(deferred ? { deferred: true } : {}),
     });
 
     try {
@@ -983,6 +1066,21 @@ export default function contribute(server: PluginServerContext) {
 
       if (target === "main_chat" ? !hasAssistantMessage : !hasAnyMessage) {
         return emptyFallback();
+      }
+
+      // Never generate or serve next-prompt suggestions while subagents or background work
+      // are still running on the main session (unless the user explicitly clicked Refresh).
+      if (target === "main_chat" && !forceRefresh) {
+        const stillWorking = await checkMainAgentHasActiveWork({
+          agentId,
+          timelineAgent: timelineAgent as AgentWorkSnapshotLike,
+          timelineEntries: timeline.entries,
+          paseo,
+          ignoreOwnRunningStatus: Boolean(forceSettled),
+        });
+        if (stillWorking) {
+          return emptyFallback(true);
+        }
       }
 
       const effectiveStatus = resolveEffectiveFingerprintStatus(
@@ -1228,10 +1326,21 @@ export default function contribute(server: PluginServerContext) {
       }),
   );
 
+  // Ensure the live provider-subagent & background-work event observer is attached before any
+  // main turn finishes so we never miss a subagent spawned during the turn.
+  server.addHook("agent.create.after", async (_payload, { paseo }) => {
+    ensureActiveWorkObserver(paseo);
+  });
+
+  server.addHook("agent.turn.before", async (_payload, { paseo }) => {
+    ensureActiveWorkObserver(paseo);
+  });
+
   // Automatically pre-generate next prompt suggestions in the background right when a main chat turn finishes.
   // Shares `inFlightAiStarters` and `aiStarterCache` with `starterSuggestionsRpc`, so the native Chat footer
   // awaits the exact same in-flight run (zero duplicate LLM calls) or gets an instant cache hit.
   server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+    ensureActiveWorkObserver(paseo);
     const prefs = await readSettings();
     const starterModelMode = prefs.starterModelMode ?? "smart";
     if (
@@ -1248,6 +1357,13 @@ export default function contribute(server: PluginServerContext) {
 
     void (async () => {
       try {
+        // Wait a short beat so any subagent / background-work event emitted right at turn end
+        // arrives before we decide whether to spend an LLM call generating next prompts.
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        if (activeWorkTracker.hasActiveWork(agent.id)) {
+          return;
+        }
+
         const first = await resolveStarterSuggestionsForAgent({
           agentId: agent.id,
           workspaceId: agent.workspaceId ?? undefined,
@@ -1258,10 +1374,16 @@ export default function contribute(server: PluginServerContext) {
           forceSettled: true,
           paseo,
         });
+        if (first.deferred) {
+          return;
+        }
         // If `agent.turn.after` fired a beat before the final assistant item flushed to the timeline,
         // retry once briefly so the pre-warm cache catches the settled turn.
         if (first.source === "default" && first.starters.length === 0) {
           await new Promise((resolve) => setTimeout(resolve, 350));
+          if (activeWorkTracker.hasActiveWork(agent.id)) {
+            return;
+          }
           await resolveStarterSuggestionsForAgent({
             agentId: agent.id,
             workspaceId: agent.workspaceId ?? undefined,
@@ -1289,5 +1411,12 @@ export default function contribute(server: PluginServerContext) {
     );
   });
 
-  return () => attachmentService.close();
+  return async () => {
+    const release = activeWorkObserverRelease;
+    activeWorkObserverRelease = null;
+    activeWorkObserverAttached = false;
+    activeWorkTracker.clear();
+    if (release) await release();
+    attachmentService.close();
+  };
 }

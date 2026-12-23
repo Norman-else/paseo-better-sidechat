@@ -320,5 +320,6 @@ export const starterSuggestionsRpc = defineRpc({
     canRefineWithAi: z.boolean(),
     cacheKey: z.string().nullable(),
     modelId: z.string().nullable().optional(),
+    deferred: z.boolean().optional(),
   }),
 });
