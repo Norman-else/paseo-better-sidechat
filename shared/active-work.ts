@@ -16,30 +16,57 @@ export interface AgentWorkSnapshotLike {
   localWaitingOn?: number | null;
   nextTurnPending?: boolean | null;
   activeTurn?: unknown;
+  lastUserMessageAt?: string | null;
 }
 
 export interface ActiveWorkSummary {
   runningProviderSubagents: number;
   backgroundWorkItems: number;
+  activeStreamTurn: boolean;
+  pendingUserReply: boolean;
+  snapshotBusy: boolean;
+  optimisticSendPending: boolean;
+  generation: number;
 }
 
 const EMPTY_SUMMARY: ActiveWorkSummary = Object.freeze({
   runningProviderSubagents: 0,
   backgroundWorkItems: 0,
+  activeStreamTurn: false,
+  pendingUserReply: false,
+  snapshotBusy: false,
+  optimisticSendPending: false,
+  generation: 0,
 });
 
 const TIMELINE_INFERRED_TTL_MS = 90_000;
+const OPTIMISTIC_SEND_TTL_MS = 6_000;
+
+interface OptimisticSendState {
+  expiresAt: number;
+  sawActive: boolean;
+}
 
 /**
  * Tracks real-time provider-native subagents (e.g. Claude Code's `Agent` / `SendMessage`
- * background subagents) and live background work items pushed via Paseo's
- * `agent.provider_subagents.update` and `agent.background_work.update` session events.
+ * background subagents), live background work items, full `agent_update` snapshots,
+ * `agent_stream` turn lifecycle events, and optimistic user sends.
+ *
+ * Also maintains a monotonic per-agent `generation` counter incremented whenever a new
+ * user message or turn begins so in-flight suggestion requests from an earlier turn can
+ * never overwrite or render over a newer turn.
  */
 export class ActiveWorkTracker {
   private readonly runningSubagentsByParent = new Map<string, Set<string>>();
   private readonly timelineInferredByParent = new Map<string, Map<string, number>>();
   private readonly terminalSubagentsByParent = new Map<string, Set<string>>();
   private readonly backgroundWorkCountByAgent = new Map<string, number>();
+  private readonly activeStreamTurnAgents = new Set<string>();
+  private readonly pendingUserReplyAgents = new Set<string>();
+  private readonly snapshotBusyAgents = new Set<string>();
+  private readonly lastUserMessageAtByAgent = new Map<string, string>();
+  private readonly optimisticSendByAgent = new Map<string, OptimisticSendState>();
+  private readonly generationByAgent = new Map<string, number>();
   private readonly summaryCache = new Map<string, ActiveWorkSummary>();
   private readonly listenersByAgent = new Map<string, Set<() => void>>();
   private readonly expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -56,6 +83,220 @@ export class ActiveWorkTracker {
     if (record.type === "agent.background_work.update") {
       this.handleBackgroundWorkUpdate(record.payload);
     }
+  }
+
+  /**
+   * Records a server-side turn start (e.g. `agent.turn.before`) so any in-flight suggestion
+   * generation started before this turn knows its output is stale.
+   */
+  noteTurnStarted(agentId: string): void {
+    if (!agentId) return;
+    this.bumpGeneration(agentId);
+    this.activeStreamTurnAgents.add(agentId);
+    const optimistic = this.optimisticSendByAgent.get(agentId);
+    if (optimistic) optimistic.sawActive = true;
+    this.updateSummaryAndNotify(agentId);
+  }
+
+  /**
+   * Records a server-side turn end (e.g. `agent.turn.after`) without clearing any still-running
+   * provider subagents or background work items.
+   */
+  noteTurnEnded(agentId: string): void {
+    if (!agentId) return;
+    const hadStream = this.activeStreamTurnAgents.delete(agentId);
+    const hadPendingReply = this.pendingUserReplyAgents.delete(agentId);
+    const hadOptimistic = this.optimisticSendByAgent.delete(agentId);
+    if (hadStream || hadPendingReply || hadOptimistic) {
+      this.rescheduleAgentTimer(agentId);
+      this.updateSummaryAndNotify(agentId);
+    }
+  }
+
+  /**
+   * Marks an optimistic user message submission at `t = 0ms` (before the daemon confirms
+   * `status: "running"`), immediately hiding any previous suggestions and invalidating
+   * in-flight suggestion requests. Auto-expires if the send fails or is a local no-op.
+   */
+  markOptimisticSend(agentId: string, nowMs = Date.now()): void {
+    if (!agentId) return;
+    this.bumpGeneration(agentId);
+    this.optimisticSendByAgent.set(agentId, {
+      expiresAt: nowMs + OPTIMISTIC_SEND_TTL_MS,
+      sawActive: false,
+    });
+    this.rescheduleAgentTimer(agentId, nowMs);
+    this.updateSummaryAndNotify(agentId);
+  }
+
+  clearOptimisticSend(agentId: string): void {
+    if (!agentId) return;
+    if (this.optimisticSendByAgent.delete(agentId)) {
+      this.rescheduleAgentTimer(agentId);
+      this.updateSummaryAndNotify(agentId);
+    }
+  }
+
+  /**
+   * Processes a full raw `agent_update` snapshot (`PaseoAgent`) carrying fields that
+   * `PluginAgentSnapshot` omits (`activeTurn`, `nextTurnPending`, `waitingOn`, `lastUserMessageAt`).
+   */
+  handleAgentSnapshot(
+    agent: AgentWorkSnapshotLike | null | undefined,
+    options?: { isInitialSnapshot?: boolean; nowMs?: number },
+  ): void {
+    const agentId = typeof agent?.id === "string" ? agent.id : "";
+    if (!agentId || !agent) return;
+    const nowMs = options?.nowMs ?? Date.now();
+    const isInitial = Boolean(options?.isInitialSnapshot);
+
+    const prevLastUserAt = this.lastUserMessageAtByAgent.get(agentId) ?? null;
+    const nextLastUserAt =
+      typeof agent.lastUserMessageAt === "string" && agent.lastUserMessageAt.length > 0
+        ? agent.lastUserMessageAt
+        : null;
+
+    let changed = false;
+    let bumpedNewSend = false;
+
+    if (nextLastUserAt) {
+      if (!isInitial && prevLastUserAt && nextLastUserAt > prevLastUserAt) {
+        this.bumpGeneration(agentId);
+        this.optimisticSendByAgent.set(agentId, {
+          expiresAt: nowMs + OPTIMISTIC_SEND_TTL_MS,
+          sawActive: false,
+        });
+        bumpedNewSend = true;
+        changed = true;
+      }
+      this.lastUserMessageAtByAgent.set(agentId, nextLastUserAt);
+    }
+
+    const busyNow =
+      agent.status === "running" ||
+      agent.status === "initializing" ||
+      (agent.activeTurn !== null && agent.activeTurn !== undefined) ||
+      Boolean(agent.nextTurnPending) ||
+      agent.attentionReason === "permission" ||
+      countedAgentBackgroundWork(agent.backgroundWork) > 0 ||
+      (typeof agent.waitingOn === "number" && agent.waitingOn > 0) ||
+      (typeof agent.localWaitingOn === "number" && agent.localWaitingOn > 0);
+
+    const wasBusy = this.snapshotBusyAgents.has(agentId);
+    if (busyNow) {
+      if (!wasBusy) {
+        this.snapshotBusyAgents.add(agentId);
+        if (!isInitial && !bumpedNewSend) {
+          this.bumpGeneration(agentId);
+        }
+        changed = true;
+      }
+      const optimistic = this.optimisticSendByAgent.get(agentId);
+      if (optimistic) {
+        optimistic.sawActive = true;
+      }
+    } else if (wasBusy) {
+      this.snapshotBusyAgents.delete(agentId);
+      // Clear stale stream/optimistic flags once an active turn transitions back to idle.
+      this.activeStreamTurnAgents.delete(agentId);
+      if (!bumpedNewSend) {
+        this.pendingUserReplyAgents.delete(agentId);
+      }
+      const optimistic = this.optimisticSendByAgent.get(agentId);
+      if (optimistic && (optimistic.sawActive || !bumpedNewSend)) {
+        this.optimisticSendByAgent.delete(agentId);
+      }
+      changed = true;
+    }
+
+    if (bumpedNewSend || changed) {
+      this.rescheduleAgentTimer(agentId, nowMs);
+      this.updateSummaryAndNotify(agentId);
+    }
+  }
+
+  /**
+   * Processes a live `agent_stream` event from `paseo.agents.ref(agentId).timeline.subscribe(...)`.
+   */
+  handleTimelineEvent(agentId: string, event: unknown, nowMs = Date.now()): void {
+    if (!agentId || !event || typeof event !== "object") return;
+    const rec = event as {
+      type?: unknown;
+      item?: { type?: unknown; text?: unknown };
+    };
+
+    if (rec.type === "turn_started") {
+      this.bumpGeneration(agentId);
+      this.activeStreamTurnAgents.add(agentId);
+      const optimistic = this.optimisticSendByAgent.get(agentId);
+      if (optimistic) optimistic.sawActive = true;
+      this.updateSummaryAndNotify(agentId);
+      return;
+    }
+
+    if (rec.type === "turn_completed" || rec.type === "turn_failed" || rec.type === "turn_canceled") {
+      const hadStream = this.activeStreamTurnAgents.delete(agentId);
+      const hadPendingReply = this.pendingUserReplyAgents.delete(agentId);
+      const hadOptimistic = this.optimisticSendByAgent.delete(agentId);
+      if (hadStream || hadPendingReply || hadOptimistic) {
+        this.rescheduleAgentTimer(agentId, nowMs);
+        this.updateSummaryAndNotify(agentId);
+      }
+      return;
+    }
+
+    if (rec.type === "timeline" && rec.item && typeof rec.item === "object") {
+      if (rec.item.type === "user_message") {
+        this.bumpGeneration(agentId);
+        this.pendingUserReplyAgents.add(agentId);
+        const optimistic = this.optimisticSendByAgent.get(agentId);
+        if (optimistic) optimistic.sawActive = true;
+        this.updateSummaryAndNotify(agentId);
+        return;
+      }
+      if (
+        rec.item.type === "assistant_message" &&
+        typeof rec.item.text === "string" &&
+        rec.item.text.trim().length > 0
+      ) {
+        if (this.pendingUserReplyAgents.delete(agentId)) {
+          this.updateSummaryAndNotify(agentId);
+        }
+      }
+    }
+  }
+
+  removeAgent(agentId: string): void {
+    if (!agentId) return;
+    const timer = this.expiryTimers.get(agentId);
+    if (timer) {
+      clearTimeout(timer);
+      this.expiryTimers.delete(agentId);
+    }
+    this.runningSubagentsByParent.delete(agentId);
+    this.timelineInferredByParent.delete(agentId);
+    this.terminalSubagentsByParent.delete(agentId);
+    this.backgroundWorkCountByAgent.delete(agentId);
+    this.activeStreamTurnAgents.delete(agentId);
+    this.pendingUserReplyAgents.delete(agentId);
+    this.snapshotBusyAgents.delete(agentId);
+    this.lastUserMessageAtByAgent.delete(agentId);
+    this.optimisticSendByAgent.delete(agentId);
+    this.generationByAgent.delete(agentId);
+    this.summaryCache.delete(agentId);
+    const listeners = this.listenersByAgent.get(agentId);
+    if (!listeners) return;
+    for (const listener of listeners) {
+      listener();
+    }
+  }
+
+  getGeneration(agentId: string): number {
+    return this.generationByAgent.get(agentId) ?? 0;
+  }
+
+  private bumpGeneration(agentId: string): void {
+    this.generationByAgent.set(agentId, (this.generationByAgent.get(agentId) ?? 0) + 1);
   }
 
   private handleProviderSubagentUpdate(payload: unknown, nowMs: number): void {
@@ -172,7 +413,7 @@ export class ActiveWorkTracker {
       }
     }
 
-    this.rescheduleInferredTimer(parentId);
+    this.rescheduleAgentTimer(parentId);
     if (changed) {
       this.updateSummaryAndNotify(parentId);
     }
@@ -186,56 +427,69 @@ export class ActiveWorkTracker {
       this.timelineInferredByParent.set(parentId, inferredMap);
     }
     inferredMap.set(subId, nowMs + TIMELINE_INFERRED_TTL_MS);
-    this.rescheduleInferredTimer(parentId, nowMs);
+    this.rescheduleAgentTimer(parentId, nowMs);
     if (!wasPresent) {
       this.updateSummaryAndNotify(parentId);
     }
   }
 
-  private pruneExpiredInferred(parentId: string, nowMs = Date.now()): boolean {
-    const inferredMap = this.timelineInferredByParent.get(parentId);
-    if (!inferredMap || inferredMap.size === 0) return false;
+  private pruneExpired(agentId: string, nowMs = Date.now()): boolean {
     let removed = false;
-    for (const [subId, expiresAt] of inferredMap.entries()) {
-      if (nowMs >= expiresAt) {
-        inferredMap.delete(subId);
-        removed = true;
+    const inferredMap = this.timelineInferredByParent.get(agentId);
+    if (inferredMap && inferredMap.size > 0) {
+      for (const [subId, expiresAt] of inferredMap.entries()) {
+        if (nowMs >= expiresAt) {
+          inferredMap.delete(subId);
+          removed = true;
+        }
+      }
+      if (inferredMap.size === 0) {
+        this.timelineInferredByParent.delete(agentId);
       }
     }
-    if (inferredMap.size === 0) {
-      this.timelineInferredByParent.delete(parentId);
+
+    const optimistic = this.optimisticSendByAgent.get(agentId);
+    if (optimistic && nowMs >= optimistic.expiresAt) {
+      this.optimisticSendByAgent.delete(agentId);
+      removed = true;
     }
+
     if (removed) {
-      this.rescheduleInferredTimer(parentId, nowMs);
-      this.updateSummaryAndNotify(parentId);
+      this.rescheduleAgentTimer(agentId, nowMs);
+      this.updateSummaryAndNotify(agentId);
     }
     return removed;
   }
 
-  private rescheduleInferredTimer(parentId: string, nowMs = Date.now()): void {
-    const existingTimer = this.expiryTimers.get(parentId);
+  private rescheduleAgentTimer(agentId: string, nowMs = Date.now()): void {
+    const existingTimer = this.expiryTimers.get(agentId);
     if (existingTimer) {
       clearTimeout(existingTimer);
-      this.expiryTimers.delete(parentId);
+      this.expiryTimers.delete(agentId);
     }
-    const inferredMap = this.timelineInferredByParent.get(parentId);
-    if (!inferredMap || inferredMap.size === 0) return;
 
     let soonest = Infinity;
-    for (const expiresAt of inferredMap.values()) {
-      if (expiresAt < soonest) soonest = expiresAt;
+    const inferredMap = this.timelineInferredByParent.get(agentId);
+    if (inferredMap) {
+      for (const expiresAt of inferredMap.values()) {
+        if (expiresAt < soonest) soonest = expiresAt;
+      }
+    }
+    const optimistic = this.optimisticSendByAgent.get(agentId);
+    if (optimistic && optimistic.expiresAt < soonest) {
+      soonest = optimistic.expiresAt;
     }
     if (!Number.isFinite(soonest)) return;
 
     const delayMs = Math.max(10, soonest - nowMs);
     const timer = setTimeout(() => {
-      this.expiryTimers.delete(parentId);
-      this.pruneExpiredInferred(parentId, Date.now());
+      this.expiryTimers.delete(agentId);
+      this.pruneExpired(agentId, Date.now());
     }, delayMs);
     if (typeof (timer as { unref?: () => void }).unref === "function") {
       (timer as { unref: () => void }).unref();
     }
-    this.expiryTimers.set(parentId, timer);
+    this.expiryTimers.set(agentId, timer);
   }
 
   private updateSummaryAndNotify(agentId: string): void {
@@ -243,12 +497,34 @@ export class ActiveWorkTracker {
     const inferredCount = this.timelineInferredByParent.get(agentId)?.size ?? 0;
     const runningProviderSubagents = explicitCount + inferredCount;
     const backgroundWorkItems = this.backgroundWorkCountByAgent.get(agentId) ?? 0;
-    if (runningProviderSubagents === 0 && backgroundWorkItems === 0) {
+    const activeStreamTurn = this.activeStreamTurnAgents.has(agentId);
+    const pendingUserReply = this.pendingUserReplyAgents.has(agentId);
+    const snapshotBusy = this.snapshotBusyAgents.has(agentId);
+    const optimisticSendPending = this.optimisticSendByAgent.has(agentId);
+    const generation = this.generationByAgent.get(agentId) ?? 0;
+
+    if (
+      runningProviderSubagents === 0 &&
+      backgroundWorkItems === 0 &&
+      !activeStreamTurn &&
+      !pendingUserReply &&
+      !snapshotBusy &&
+      !optimisticSendPending &&
+      generation === 0
+    ) {
       this.summaryCache.delete(agentId);
     } else {
       this.summaryCache.set(
         agentId,
-        Object.freeze({ runningProviderSubagents, backgroundWorkItems }),
+        Object.freeze({
+          runningProviderSubagents,
+          backgroundWorkItems,
+          activeStreamTurn,
+          pendingUserReply,
+          snapshotBusy,
+          optimisticSendPending,
+          generation,
+        }),
       );
     }
     const listeners = this.listenersByAgent.get(agentId);
@@ -260,13 +536,31 @@ export class ActiveWorkTracker {
 
   getSummary(agentId: string, nowMs?: number): ActiveWorkSummary {
     if (nowMs !== undefined) {
-      this.pruneExpiredInferred(agentId, nowMs);
+      this.pruneExpired(agentId, nowMs);
     }
     return this.summaryCache.get(agentId) ?? EMPTY_SUMMARY;
   }
 
   hasActiveWork(agentId: string, nowMs = Date.now()): boolean {
-    this.pruneExpiredInferred(agentId, nowMs);
+    this.pruneExpired(agentId, nowMs);
+    const summary = this.summaryCache.get(agentId);
+    if (!summary) return false;
+    return (
+      summary.runningProviderSubagents > 0 ||
+      summary.backgroundWorkItems > 0 ||
+      summary.activeStreamTurn ||
+      summary.pendingUserReply ||
+      summary.snapshotBusy ||
+      summary.optimisticSendPending
+    );
+  }
+
+  /**
+   * Checks specifically whether subagents or background work items (independent of the main
+   * agent's own turn lifecycle) are still running.
+   */
+  hasActiveSubagentOrBackgroundWork(agentId: string, nowMs = Date.now()): boolean {
+    this.pruneExpired(agentId, nowMs);
     const summary = this.summaryCache.get(agentId);
     if (!summary) return false;
     return summary.runningProviderSubagents > 0 || summary.backgroundWorkItems > 0;
@@ -298,12 +592,23 @@ export class ActiveWorkTracker {
       ...this.runningSubagentsByParent.keys(),
       ...this.timelineInferredByParent.keys(),
       ...this.backgroundWorkCountByAgent.keys(),
+      ...this.activeStreamTurnAgents.keys(),
+      ...this.pendingUserReplyAgents.keys(),
+      ...this.snapshotBusyAgents.keys(),
+      ...this.optimisticSendByAgent.keys(),
+      ...this.generationByAgent.keys(),
       ...this.listenersByAgent.keys(),
     ]);
     this.runningSubagentsByParent.clear();
     this.timelineInferredByParent.clear();
     this.terminalSubagentsByParent.clear();
     this.backgroundWorkCountByAgent.clear();
+    this.activeStreamTurnAgents.clear();
+    this.pendingUserReplyAgents.clear();
+    this.snapshotBusyAgents.clear();
+    this.lastUserMessageAtByAgent.clear();
+    this.optimisticSendByAgent.clear();
+    this.generationByAgent.clear();
     this.summaryCache.clear();
     for (const agentId of affected) {
       const listeners = this.listenersByAgent.get(agentId);
@@ -348,6 +653,32 @@ export function hasRunningToolCallInLatestTurn(
   return false;
 }
 
+/**
+ * Checks whether the latest `user_message` in the timeline has NOT yet been answered by a
+ * non-empty `assistant_message` — e.g. right after the user sent a new message while the
+ * agent is still starting or mid-turn.
+ */
+export function hasUnansweredLatestUserMessage(
+  entries: ReadonlyArray<TimelineEntryLike> | undefined,
+): boolean {
+  if (!entries || entries.length === 0) return false;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const item = entries[i]?.item;
+    if (!item) continue;
+    if (
+      item.type === "assistant_message" &&
+      typeof item.text === "string" &&
+      item.text.trim().length > 0
+    ) {
+      return false;
+    }
+    if (item.type === "user_message") {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isActiveForegroundChildSubagent(
   child: AgentWorkSnapshotLike,
   parentAgentId: string,
@@ -377,7 +708,7 @@ export function hasActiveMainAgentWork(input: {
   childAgents?: ReadonlyArray<AgentWorkSnapshotLike>;
   activeChildSubagentCount?: number;
   liveBackgroundWorkCount?: number;
-  trackerSummary?: ActiveWorkSummary;
+  trackerSummary?: Partial<ActiveWorkSummary>;
   timelineEntries?: ReadonlyArray<TimelineEntryLike>;
   ignoreOwnRunningStatus?: boolean;
 }): boolean {
@@ -408,7 +739,15 @@ export function hasActiveMainAgentWork(input: {
 
   if (
     trackerSummary &&
-    (trackerSummary.runningProviderSubagents > 0 || trackerSummary.backgroundWorkItems > 0)
+    ((trackerSummary.runningProviderSubagents ?? 0) > 0 ||
+      (trackerSummary.backgroundWorkItems ?? 0) > 0 ||
+      (!ignoreOwnRunningStatus &&
+        Boolean(
+          trackerSummary.activeStreamTurn ||
+            trackerSummary.pendingUserReply ||
+            trackerSummary.snapshotBusy ||
+            trackerSummary.optimisticSendPending,
+        )))
   ) {
     return true;
   }
@@ -418,6 +757,10 @@ export function hasActiveMainAgentWork(input: {
   }
 
   if (hasRunningToolCallInLatestTurn(timelineEntries)) {
+    return true;
+  }
+
+  if (hasUnansweredLatestUserMessage(timelineEntries)) {
     return true;
   }
 

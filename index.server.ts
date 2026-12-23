@@ -1068,8 +1068,14 @@ export default function contribute(server: PluginServerContext) {
         return emptyFallback();
       }
 
-      // Never generate or serve next-prompt suggestions while subagents or background work
-      // are still running on the main session (unless the user explicitly clicked Refresh).
+      // Capture generation & lastUserMessageAt before running any potentially slow AI helper so
+      // we can detect if the user sent a new message or started a new turn while generating.
+      const startGeneration = activeWorkTracker.getGeneration(agentId);
+      const startLastUserMessageAt =
+        (timelineAgent as AgentWorkSnapshotLike).lastUserMessageAt ?? null;
+
+      // Never generate or serve next-prompt suggestions while subagents, background work,
+      // or an unanswered user message are active on the main session (unless manual Refresh).
       if (target === "main_chat" && !forceRefresh) {
         const stillWorking = await checkMainAgentHasActiveWork({
           agentId,
@@ -1285,6 +1291,47 @@ export default function contribute(server: PluginServerContext) {
       }
 
       const aiResult = await aiPromise;
+
+      // Post-generation freshness guard: if the user sent a new message, a new turn started,
+      // or any subagent / background work became active while the suggestion model was running,
+      // discard the now-stale suggestions so they are never returned or painted over the new turn.
+      if (target === "main_chat" && !forceRefresh) {
+        if (
+          activeWorkTracker.getGeneration(agentId) !== startGeneration ||
+          activeWorkTracker.hasActiveWork(agentId)
+        ) {
+          return emptyFallback(true);
+        }
+        const fresh = await paseo.agents
+          .ref(agentId)
+          .refresh()
+          .catch(() => null);
+        const freshAgent = (fresh?.agent ?? null) as AgentWorkSnapshotLike | null;
+        if (freshAgent) {
+          const freshLastUserAt = freshAgent.lastUserMessageAt ?? null;
+          if (
+            freshLastUserAt &&
+            startLastUserMessageAt &&
+            freshLastUserAt !== startLastUserMessageAt
+          ) {
+            return emptyFallback(true);
+          }
+          if (!startLastUserMessageAt && freshLastUserAt) {
+            return emptyFallback(true);
+          }
+          const becameBusy = await checkMainAgentHasActiveWork({
+            agentId,
+            timelineAgent: freshAgent,
+            timelineEntries: undefined,
+            paseo,
+            ignoreOwnRunningStatus: false,
+          });
+          if (becameBusy) {
+            return emptyFallback(true);
+          }
+        }
+      }
+
       if (aiResult && aiResult.starters.length > 0) {
         rememberAiStarters(cacheKey, aiResult);
         return {
@@ -1332,8 +1379,9 @@ export default function contribute(server: PluginServerContext) {
     ensureActiveWorkObserver(paseo);
   });
 
-  server.addHook("agent.turn.before", async (_payload, { paseo }) => {
+  server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
     ensureActiveWorkObserver(paseo);
+    activeWorkTracker.noteTurnStarted(agent.id);
   });
 
   // Automatically pre-generate next prompt suggestions in the background right when a main chat turn finishes.
@@ -1341,6 +1389,7 @@ export default function contribute(server: PluginServerContext) {
   // awaits the exact same in-flight run (zero duplicate LLM calls) or gets an instant cache hit.
   server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
     ensureActiveWorkObserver(paseo);
+    activeWorkTracker.noteTurnEnded(agent.id);
     const prefs = await readSettings();
     const starterModelMode = prefs.starterModelMode ?? "smart";
     if (
@@ -1355,12 +1404,16 @@ export default function contribute(server: PluginServerContext) {
       return;
     }
 
+    const settledGeneration = activeWorkTracker.getGeneration(agent.id);
     void (async () => {
       try {
         // Wait a short beat so any subagent / background-work event emitted right at turn end
         // arrives before we decide whether to spend an LLM call generating next prompts.
         await new Promise((resolve) => setTimeout(resolve, 250));
-        if (activeWorkTracker.hasActiveWork(agent.id)) {
+        if (
+          activeWorkTracker.getGeneration(agent.id) !== settledGeneration ||
+          activeWorkTracker.hasActiveWork(agent.id)
+        ) {
           return;
         }
 
@@ -1381,7 +1434,10 @@ export default function contribute(server: PluginServerContext) {
         // retry once briefly so the pre-warm cache catches the settled turn.
         if (first.source === "default" && first.starters.length === 0) {
           await new Promise((resolve) => setTimeout(resolve, 350));
-          if (activeWorkTracker.hasActiveWork(agent.id)) {
+          if (
+            activeWorkTracker.getGeneration(agent.id) !== settledGeneration ||
+            activeWorkTracker.hasActiveWork(agent.id)
+          ) {
             return;
           }
           await resolveStarterSuggestionsForAgent({

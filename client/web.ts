@@ -1068,3 +1068,127 @@ export function useNativeComposerGhostText(options: NativeComposerGhostTextOptio
     };
   }, [anchorNode, enabled]);
 }
+
+function isLocalSidechatSlashPrompt(text: string): boolean {
+  const trimmed = text.trim();
+  return /^\/(btw|sidechat)(\s|$)/i.test(trimmed);
+}
+
+/**
+ * Observes native composer submissions (keyboard send shortcut or Send button click) on
+ * Web/Electron at `t = 0ms` — even while suggestions from the previous turn are still
+ * generating and before the remote daemon updates `agent.status` to `"running"`.
+ */
+export function useNativeComposerSubmitObserver(options: {
+  anchorNode: unknown;
+  enabled: boolean;
+  sendShortcut: SendShortcutMode;
+  onSubmit(): void;
+}): void {
+  const { anchorNode, enabled, sendShortcut, onSubmit } = options;
+  const onSubmitRef = useRef(onSubmit);
+  const sendShortcutRef = useRef(sendShortcut);
+  onSubmitRef.current = onSubmit;
+  sendShortcutRef.current = sendShortcut;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || typeof document === "undefined" || !enabled) {
+      return;
+    }
+    const anchor = unwrapWebDomElement(anchorNode);
+    if (!anchor) return;
+
+    let disposed = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let clickCheckTimer: ReturnType<typeof setTimeout> | null = null;
+    let detachTarget: (() => void) | null = null;
+
+    const attachTo = (root: DomElement, textarea: DomElement) => {
+      let isComposing = false;
+
+      const onCompositionStart = () => {
+        isComposing = true;
+      };
+      const onCompositionEnd = () => {
+        isComposing = false;
+      };
+
+      const onKeyDown = (event: DomEvent) => {
+        if (event.key !== "Enter") return;
+        if (isComposing || event.isComposing || event.keyCode === 229) return;
+        if (event.shiftKey || event.altKey) return;
+
+        const hasCmdOrCtrl = Boolean(event.metaKey || event.ctrlKey);
+        if (sendShortcutRef.current === "mod-enter" && !hasCmdOrCtrl) return;
+
+        const isAutocompleteOpen = Boolean(
+          root.querySelector?.('[role="listbox"], [role="menu"]'),
+        );
+        if (isAutocompleteOpen) return;
+
+        const rawValue = typeof textarea.value === "string" ? textarea.value : "";
+        if (!rawValue.trim() || isLocalSidechatSlashPrompt(rawValue)) return;
+
+        onSubmitRef.current();
+      };
+
+      const onRootClick = (event: DomEvent) => {
+        const target = event.target;
+        if (!target || typeof target.closest !== "function") return;
+        if (!target.closest('button, [role="button"]')) return;
+
+        const rawValue = typeof textarea.value === "string" ? textarea.value : "";
+        if (!rawValue.trim() || isLocalSidechatSlashPrompt(rawValue)) return;
+
+        if (clickCheckTimer) clearTimeout(clickCheckTimer);
+        clickCheckTimer = setTimeout(() => {
+          clickCheckTimer = null;
+          if (disposed) return;
+          const afterValue = typeof textarea.value === "string" ? textarea.value : "";
+          if (!afterValue.trim()) {
+            onSubmitRef.current();
+          }
+        }, 60);
+      };
+
+      textarea.addEventListener?.("keydown", onKeyDown, true);
+      textarea.addEventListener?.("compositionstart", onCompositionStart, false);
+      textarea.addEventListener?.("compositionend", onCompositionEnd, false);
+      root.addEventListener?.("click", onRootClick, true);
+
+      detachTarget = () => {
+        if (clickCheckTimer) {
+          clearTimeout(clickCheckTimer);
+          clickCheckTimer = null;
+        }
+        textarea.removeEventListener?.("keydown", onKeyDown, true);
+        textarea.removeEventListener?.("compositionstart", onCompositionStart, false);
+        textarea.removeEventListener?.("compositionend", onCompositionEnd, false);
+        root.removeEventListener?.("click", onRootClick, true);
+      };
+    };
+
+    let attempts = 0;
+    const tryFindAndAttach = () => {
+      if (disposed) return;
+      const found = findScopedNativeComposerTextarea(anchor);
+      if (found) {
+        attachTo(found.root, found.textarea);
+        return;
+      }
+      attempts += 1;
+      if (attempts < 12) {
+        retryTimer = setTimeout(tryFindAndAttach, 150);
+      }
+    };
+
+    tryFindAndAttach();
+
+    return () => {
+      disposed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      detachTarget?.();
+      detachTarget = null;
+    };
+  }, [anchorNode, enabled]);
+}

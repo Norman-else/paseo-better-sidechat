@@ -34,7 +34,13 @@ import {
   stripInlineMarkdownFormatting,
   type StarterPromptItem,
 } from "../shared/starters";
-import { useAgentActiveWork } from "./active-work";
+import {
+  clearClientOptimisticSend,
+  getClientActiveWorkGeneration,
+  handleClientTimelineEvent,
+  markClientOptimisticSend,
+  useAgentActiveWork,
+} from "./active-work";
 import {
   subscribeMainChatNextPromptActionPreference,
   subscribeMainChatNextPromptsPreference,
@@ -46,6 +52,7 @@ import {
   pointerCursorStyle,
   useHostAppearance,
   useNativeComposerGhostText,
+  useNativeComposerSubmitObserver,
 } from "./web";
 
 export interface NativeChatFooterItemProps extends PluginHostProps {
@@ -198,6 +205,41 @@ export function NativeChatSuggestionsFooter({
       }),
   );
 
+  const isMainAgentBusyRef = useRef(isMainAgentBusy);
+  isMainAgentBusyRef.current = isMainAgentBusy;
+
+  // Observe live `agent_stream` events (`turn_started`, `user_message`, `turn_completed`)
+  // so newly submitted messages immediately suppress in-flight suggestions even before the
+  // stripped `PluginAgentSnapshot.status` catches up.
+  useEffect(() => {
+    if (!featureEnabled || !agentId) return;
+    let active = true;
+    let subscription: { release: () => Promise<void> } | null = null;
+    try {
+      subscription = paseo.agents.ref(agentId).timeline.subscribe((message) => {
+        if (!active) return;
+        handleClientTimelineEvent(agentId, message.event);
+      });
+    } catch {
+      subscription = null;
+    }
+    return () => {
+      active = false;
+      void subscription?.release().catch(() => {});
+    };
+  }, [featureEnabled, agentId, paseo]);
+
+  const handleNativeComposerSubmit = useCallback(() => {
+    markClientOptimisticSend(agentId);
+  }, [agentId]);
+
+  useNativeComposerSubmitObserver({
+    anchorNode,
+    enabled: featureEnabled,
+    sendShortcut: appearance.sendShortcut,
+    onSubmit: handleNativeComposerSubmit,
+  });
+
   const stickyKey = `${host.id}:${agentId}:${prefs.starterModelMode}`;
   const [stickyEntry, setStickyEntry] = useState<StickySuggestionEntry | null>(
     () => stickyNextPromptsCache.get(stickyKey) ?? null,
@@ -259,7 +301,7 @@ export function NativeChatSuggestionsFooter({
   const turnDismissKey = `${agentId}:${turnSettleEpoch}`;
   const isDismissedForTurn = dismissedTurnKey === turnDismissKey;
   const settledStamp = isEligibleMainAgent
-    ? `${turnSettleEpoch}:${agent?.updatedAt ?? ""}:${prefs.starterModelMode}`
+    ? `${turnSettleEpoch}:${trackedWork.generation}:${agent?.updatedAt ?? ""}:${prefs.starterModelMode}`
     : "";
   const requestedMode = prefs.starterModelMode === "off" ? "instant" : "ai";
 
@@ -296,7 +338,9 @@ export function NativeChatSuggestionsFooter({
 
   // Persist every valid non-default suggestion response in the sticky cache so benign
   // `agent.updatedAt` bumps or transient network errors never wipe visible suggestions.
+  // Never write stale results that resolved after the agent became busy or started a new turn.
   useEffect(() => {
+    if (!isEligibleMainAgent || isMainAgentBusy) return;
     const data = suggestionsQuery.data;
     if (!data) return;
     if (data.source !== "default" && data.starters.length > 0) {
@@ -317,16 +361,24 @@ export function NativeChatSuggestionsFooter({
         return next;
       });
     } else if (data.source === "default" && data.starters.length === 0) {
-      // Server confirmed the session truly has no assistant messages yet.
+      // Server confirmed the session truly has no assistant messages yet (or deferred).
       clearStickySuggestionsForAgent(host.id, agentId);
       setStickyEntry(null);
     }
-  }, [suggestionsQuery.data, stickyKey, host.id, agentId]);
+  }, [
+    suggestionsQuery.data,
+    isEligibleMainAgent,
+    isMainAgentBusy,
+    stickyKey,
+    host.id,
+    agentId,
+  ]);
 
   const activeCacheKey = suggestionsQuery.data?.cacheKey ?? stickyEntry?.cacheKey ?? null;
 
   const handleRefresh = useCallback(async () => {
     if (!isEligibleMainAgent || refreshing || sendingItemId) return;
+    const startGeneration = getClientActiveWorkGeneration(agentId);
     setRefreshing(true);
     setFilledItemId(null);
     setActiveGhostIndex(0);
@@ -340,6 +392,12 @@ export function NativeChatSuggestionsFooter({
         mode: requestedMode,
         forceRefresh: true,
       });
+      if (
+        isMainAgentBusyRef.current ||
+        getClientActiveWorkGeneration(agentId) !== startGeneration
+      ) {
+        return;
+      }
       if (refreshed.starters.length > 0) {
         const nextEntry: StickySuggestionEntry = {
           starters: refreshed.starters,
@@ -395,9 +453,11 @@ export function NativeChatSuggestionsFooter({
     async (item: StarterPromptItem) => {
       if (sendingItemId) return;
       setSendingItemId(item.id);
+      markClientOptimisticSend(agentId);
       try {
         await paseo.agents.ref(agentId).send(item.prompt);
       } catch (error) {
+        clearClientOptimisticSend(agentId);
         setSendingItemId(null);
         toast.error(
           error instanceof Error ? error.message : t("mainNextPromptSendFailed"),
@@ -408,6 +468,9 @@ export function NativeChatSuggestionsFooter({
   );
 
   const items = useMemo<StarterPromptItem[]>(() => {
+    if (!isEligibleMainAgent || isMainAgentBusy) {
+      return [];
+    }
     if (
       manualOverride &&
       manualOverride.agentId === agentId &&
@@ -428,7 +491,15 @@ export function NativeChatSuggestionsFooter({
       return stickyEntry.starters;
     }
     return [];
-  }, [manualOverride, agentId, activeCacheKey, suggestionsQuery.data, stickyEntry]);
+  }, [
+    isEligibleMainAgent,
+    isMainAgentBusy,
+    manualOverride,
+    agentId,
+    activeCacheKey,
+    suggestionsQuery.data,
+    stickyEntry,
+  ]);
 
   const safeGhostIndex = items.length > 0 ? activeGhostIndex % items.length : 0;
   const activeGhostItem = items[safeGhostIndex] ?? null;

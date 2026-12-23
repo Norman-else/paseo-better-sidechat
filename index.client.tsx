@@ -8,8 +8,11 @@ import type {
 import type { ComponentType } from "react";
 import {
   clearClientActiveWork,
+  handleClientAgentSnapshot,
   handleClientSessionWorkEvent,
+  removeClientTrackedAgent,
 } from "./client/active-work";
+import type { AgentWorkSnapshotLike } from "./shared/active-work";
 import { setHostPluginClientCapabilities } from "./client/external-timeline-plugins";
 import {
   enqueueSidechatHandoff,
@@ -289,14 +292,19 @@ export default function contribute(client: PluginClientContext) {
           clearPills();
           knownAgents.clear();
           for (const { agent } of entries) {
+            handleClientAgentSnapshot(agent as AgentWorkSnapshotLike, {
+              isInitialSnapshot: true,
+            });
             syncAgentPill(agent);
           }
         },
         update: (message) => {
           if (message.type !== "agent_update") return;
           if (message.payload.kind === "upsert") {
+            handleClientAgentSnapshot(message.payload.agent as AgentWorkSnapshotLike);
             syncAgentPill(message.payload.agent);
           } else {
+            removeClientTrackedAgent(message.payload.agentId);
             knownAgents.delete(message.payload.agentId);
             pills.get(message.payload.agentId)?.remove();
             pills.delete(message.payload.agentId);
