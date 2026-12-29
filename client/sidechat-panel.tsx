@@ -1479,7 +1479,8 @@ function SidechatSurface({
         },
       },
     ];
-    for (const thread of threads) {
+    // Hermes shares loop variables between closures, so use callbacks, not for...of.
+    threads.forEach((thread) => {
       const entry = enabledProviderEntries.find((e) => e.provider === thread.provider);
       const providerLabel = formatProviderLabel(thread.provider, entry?.label);
       const threadSvg =
@@ -1507,7 +1508,7 @@ function SidechatSurface({
           patchTabState({ sideAgentId: thread.agentId, contextOverride: null });
         },
       });
-    }
+    });
     if (activeSideAgentId && navigation?.openAgent) {
       opts.push({
         id: "__promote__",
@@ -1566,12 +1567,13 @@ function SidechatSurface({
     const multiProvider = enabledProviderEntries.length > 1;
     const items: MenuOption[] = [];
 
-    for (const entry of enabledProviderEntries) {
+    // Hermes shares loop variables between closures, so use callbacks, not for...of.
+    enabledProviderEntries.forEach((entry) => {
       const providerLabel = formatProviderLabel(entry.provider, entry.label);
       const providerSvg = resolveProviderIconSvg(entry.provider, entry.iconSvg);
       const selectable = (entry.models ?? []).filter((m) => m.isSelectable !== false);
 
-      for (const m of selectable) {
+      selectable.forEach((m) => {
         const key = `${m.provider}/${m.id}`;
         const isSelected = m.provider === effectiveProvider && m.id === effectiveModelId;
         items.push({
@@ -1620,8 +1622,8 @@ function SidechatSurface({
             });
           },
         });
-      }
-    }
+      });
+    });
     return items;
   }, [
     enabledProviderEntries,

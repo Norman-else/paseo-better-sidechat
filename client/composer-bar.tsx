@@ -496,6 +496,14 @@ export function SidechatComposerBar({
       setPendingUploadNames((prev) => [...prev, ...accepted.map((f) => f.fileName)]);
       const uploadedAttachments: SidechatComposerAttachment[] = [];
 
+      // Hermes shares loop variables between closures, so the updater gets its own scope.
+      const clearPendingName = (name: string) =>
+        setPendingUploadNames((prev) => {
+          const idx = prev.indexOf(name);
+          if (idx === -1) return prev;
+          return [...prev.slice(0, idx), ...prev.slice(idx + 1)];
+        });
+
       for (const file of accepted) {
         try {
           const res = await callUploadFile({
@@ -511,11 +519,7 @@ export function SidechatComposerBar({
         } catch (error) {
           toast.error(error instanceof Error ? error.message : `Failed to upload ${file.fileName}`);
         } finally {
-          setPendingUploadNames((prev) => {
-            const idx = prev.indexOf(file.fileName);
-            if (idx === -1) return prev;
-            return [...prev.slice(0, idx), ...prev.slice(idx + 1)];
-          });
+          clearPendingName(file.fileName);
         }
       }
 

@@ -391,7 +391,9 @@ function syncEvaluatedPluginsForHost(
                 sharedHostCapabilities ? sharedHostCapabilities.playAudio(src) : Promise.resolve(),
             }
           : null,
-        invokeDirectRpc: (method, params) => invokeForPlugin(entry.id, method, params),
+        // Hermes shares loop variables between closures, so bind the id in its own scope.
+        invokeDirectRpc: ((pluginId: string) => (method, params) =>
+          invokeForPlugin(pluginId, method, params))(entry.id),
       });
       if (
         evaluated.timelineTransformers.length > 0 ||
