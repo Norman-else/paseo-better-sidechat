@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildAnswers,
+  dismissSubmitsEmpty,
   EMPTY_ANSWER,
   isAnswered,
   parseQuestions,
@@ -45,4 +46,13 @@ test("a single choice replaces a typed answer but keeps its text", () => {
   assert.equal(buildAnswers([one], [toggleOption(one, picked, 1)]).Pick, "other");
   assert.equal(isAnswered(one, EMPTY_ANSWER), false);
   assert.equal(isAnswered(one, typeAnswer(one, EMPTY_ANSWER, "  ")), false);
+});
+
+test("skipping an optional text prompt sends an empty answer", () => {
+  const questions = parseQuestions({
+    kind: "question",
+    input: { questions: [{ question: "Notes?", header: "Notes", options: [], allowEmpty: true }] },
+  })!;
+  assert.equal(dismissSubmitsEmpty(questions), true);
+  assert.deepEqual(buildAnswers(questions, []), { Notes: "", "Notes?": "" });
 });

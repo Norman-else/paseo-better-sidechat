@@ -57,14 +57,14 @@ export function QuestionForm({
     setResponding(true);
     void onRespond(request.id, response).finally(() => setResponding(false));
   };
-  const submit = () =>
+  const submit = (submitted: readonly FormAnswer[]) =>
     respond({
       behavior: "allow",
-      updatedInput: { ...request.input, answers: buildAnswers(questions, answers) },
+      updatedInput: { ...request.input, answers: buildAnswers(questions, submitted) },
     });
   const dismiss = () =>
     dismissSubmitsEmpty(questions)
-      ? submit()
+      ? submit([])
       : respond({ behavior: "deny", message: "Dismissed by user" });
 
   const renderButton = (label: string, primary: boolean, disabled: boolean, onPress: () => void) => (
@@ -135,7 +135,9 @@ export function QuestionForm({
                   <Pressable
                     key={`${optionIndex}:${option.label}`}
                     accessibilityRole={q.multiSelect ? "checkbox" : "radio"}
-                    accessibilityLabel={option.label}
+                    accessibilityLabel={[option.label, option.description, option.preview]
+                      .filter(Boolean)
+                      .join(". ")}
                     accessibilityState={{ checked, disabled: responding }}
                     disabled={responding}
                     onPress={() => update(qIndex, (a) => toggleOption(q, a, optionIndex))}
@@ -244,7 +246,7 @@ export function QuestionForm({
           responding,
           dismiss,
         )}
-        {renderButton(t("questionSubmit"), true, responding || !complete, submit)}
+        {renderButton(t("questionSubmit"), true, responding || !complete, () => submit(answers))}
       </View>
     </View>
   );
