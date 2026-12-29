@@ -66,13 +66,17 @@ export function toggleOption(q: FormQuestion, answer: FormAnswer, index: number)
         : [...answer.selected, index].sort((a, b) => a - b),
     };
   }
-  // A single-choice option and a typed answer replace each other.
-  return { selected: has ? [] : [index], text: "" };
+  // Only one of them is the answer, but the typed text stays so a mis-tap cannot lose it.
+  return { ...answer, selected: has ? [] : [index] };
 }
 
 export function typeAnswer(q: FormQuestion, answer: FormAnswer, text: string): FormAnswer {
   return { selected: !q.multiSelect && text.length > 0 ? [] : answer.selected, text };
 }
+
+/** A picked single choice is sent instead of the typed text, which is only kept. */
+export const textReplaced = (q: FormQuestion, answer: FormAnswer) =>
+  !q.multiSelect && answer.selected.length > 0;
 
 export function isAnswered(q: FormQuestion, answer: FormAnswer): boolean {
   if (answer.selected.length > 0) return true;
@@ -88,7 +92,7 @@ export function buildAnswers(
   questions.forEach((q, index) => {
     const answer = answers[index] ?? EMPTY_ANSWER;
     const parts = answer.selected.map((i) => q.options[i].label);
-    const text = showsTextInput(q) ? answer.text.trim() : "";
+    const text = showsTextInput(q) && !textReplaced(q, answer) ? answer.text.trim() : "";
     if (text) parts.push(text);
     if (parts.length === 0 && !(q.allowEmpty && q.options.length === 0)) return;
     result[q.header] = parts.join(", ");

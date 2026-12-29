@@ -35,11 +35,14 @@ test("each option selects itself and answers use Paseo's keys", () => {
   });
 });
 
-test("a typed answer and a single choice replace each other", () => {
+test("a single choice replaces a typed answer but keeps its text", () => {
   const [one] = parseQuestions({ kind: "question", input })!;
   const typed = typeAnswer(one, toggleOption(one, EMPTY_ANSWER, 0), "other");
   assert.deepEqual(typed, { selected: [], text: "other" });
-  assert.deepEqual(toggleOption(one, typed, 1), { selected: [1], text: "" });
+  const picked = toggleOption(one, typed, 1);
+  assert.deepEqual(picked, { selected: [1], text: "other" });
+  assert.equal(buildAnswers([one], [picked]).Pick, "B");
+  assert.equal(buildAnswers([one], [toggleOption(one, picked, 1)]).Pick, "other");
   assert.equal(isAnswered(one, EMPTY_ANSWER), false);
   assert.equal(isAnswered(one, typeAnswer(one, EMPTY_ANSWER, "  ")), false);
 });

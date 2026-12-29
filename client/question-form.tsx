@@ -15,6 +15,7 @@ import {
   type FormQuestion,
   isAnswered,
   showsTextInput,
+  textReplaced,
   toggleOption,
   typeAnswer,
 } from "../shared/question-form";
@@ -216,7 +217,9 @@ export function QuestionForm({
                     borderWidth: 1,
                     borderColor: colors.border,
                     fontSize,
-                    color: colors.foreground,
+                    color: textReplaced(q, answers[qIndex])
+                      ? colors.foregroundMuted
+                      : colors.foreground,
                   },
                   noOutlineInputStyle,
                 ]}
