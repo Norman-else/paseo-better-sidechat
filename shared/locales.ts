@@ -88,6 +88,9 @@ const ja: LocaleTable = {
   permissionRequired: "権限の確認が必要です",
   allowPermission: "許可",
   denyPermission: "拒否",
+  questionSubmit: "送信",
+  questionDismiss: "閉じる",
+  questionOtherPlaceholder: "別の回答を入力…",
 
   composerPlaceholder: "サイド質問を入力…（{{shortcut}} で送信）",
   sendButton: "送信",
@@ -315,6 +318,9 @@ const ko: LocaleTable = {
   permissionRequired: "권한 승인 필요",
   allowPermission: "허용",
   denyPermission: "거부",
+  questionSubmit: "보내기",
+  questionDismiss: "닫기",
+  questionOtherPlaceholder: "직접 입력…",
 
   composerPlaceholder: "사이드 질문 입력… ({{shortcut}} 전송)",
   sendButton: "전송",
@@ -542,6 +548,9 @@ const es: LocaleTable = {
   permissionRequired: "Permiso requerido",
   allowPermission: "Permitir",
   denyPermission: "Denegar",
+  questionSubmit: "Enviar",
+  questionDismiss: "Descartar",
+  questionOtherPlaceholder: "Escribe otra respuesta…",
 
   composerPlaceholder: "Haz una pregunta lateral… ({{shortcut}} para enviar)",
   sendButton: "Enviar",
@@ -769,6 +778,9 @@ const fr: LocaleTable = {
   permissionRequired: "Autorisation requise",
   allowPermission: "Autoriser",
   denyPermission: "Refuser",
+  questionSubmit: "Envoyer",
+  questionDismiss: "Ignorer",
+  questionOtherPlaceholder: "Saisir une autre réponse…",
 
   composerPlaceholder: "Poser une question latérale… ({{shortcut}} pour envoyer)",
   sendButton: "Envoyer",
@@ -996,6 +1008,9 @@ const ptBR: LocaleTable = {
   permissionRequired: "Permissão solicitada",
   allowPermission: "Permitir",
   denyPermission: "Negar",
+  questionSubmit: "Enviar",
+  questionDismiss: "Dispensar",
+  questionOtherPlaceholder: "Digite outra resposta…",
 
   composerPlaceholder: "Faça uma pergunta lateral… ({{shortcut}} para enviar)",
   sendButton: "Enviar",
@@ -1223,6 +1238,9 @@ const ru: LocaleTable = {
   permissionRequired: "Требуется разрешение",
   allowPermission: "Разрешить",
   denyPermission: "Отклонить",
+  questionSubmit: "Отправить",
+  questionDismiss: "Закрыть",
+  questionOtherPlaceholder: "Введите другой ответ…",
 
   composerPlaceholder: "Задайте вопрос в боковом чате… ({{shortcut}} для отправки)",
   sendButton: "Отправить",
@@ -1450,6 +1468,9 @@ const ar: LocaleTable = {
   permissionRequired: "مطلوب إذن",
   allowPermission: "سماح",
   denyPermission: "رفض",
+  questionSubmit: "إرسال",
+  questionDismiss: "تجاهل",
+  questionOtherPlaceholder: "اكتب إجابة أخرى…",
 
   composerPlaceholder: "اطرح سؤالاً جانبياً… ({{shortcut}} للإرسال)",
   sendButton: "إرسال",
