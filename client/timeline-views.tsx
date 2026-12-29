@@ -9,6 +9,7 @@ import { memo, useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { DerivedPalette, HostAppearanceSettings } from "../shared/appearance";
 import { formatWorkSummaryLabel } from "../shared/messages";
+import { parseQuestions } from "../shared/question-form";
 import {
   describeSidechatToolCall,
   type ProjectedRow,
@@ -31,6 +32,7 @@ import {
   type LightboxImagePreview,
 } from "./image-attachments";
 import type { useMessages } from "./messages";
+import { QuestionForm } from "./question-form";
 import { Spinner } from "./spinner";
 import { codeScopeProps, pointerCursorStyle } from "./web";
 
@@ -1172,10 +1174,25 @@ export function PermissionRequestBanner({
   onRespond,
 }: SharedRowVisualProps & {
   requests: readonly AgentPermissionRequest[];
-  onRespond(requestId: string, response: AgentPermissionResponse): void;
+  onRespond(requestId: string, response: AgentPermissionResponse): Promise<void>;
 }) {
   if (requests.length === 0) return null;
   const req = requests[0];
+  const questions = parseQuestions(req);
+  if (questions) {
+    return (
+      <QuestionForm
+        key={req.id}
+        request={req}
+        questions={questions}
+        theme={theme}
+        appearance={appearance}
+        compact={compact}
+        t={t}
+        onRespond={onRespond}
+      />
+    );
+  }
   const { colors } = theme;
   const btnHeight = compact ? 38 : 28;
 

@@ -109,6 +109,9 @@ export const en = {
   permissionRequired: "Permission requested",
   allowPermission: "Allow",
   denyPermission: "Deny",
+  questionSubmit: "Submit",
+  questionDismiss: "Dismiss",
+  questionOtherPlaceholder: "Type another answer…",
 
   // Composer & Controls
   composerPlaceholder: "Ask a side question… ({{shortcut}} to send)",
@@ -354,6 +357,9 @@ export const zh: LocaleTable = {
   permissionRequired: "需要工具权限确认",
   allowPermission: "允许",
   denyPermission: "拒绝",
+  questionSubmit: "提交",
+  questionDismiss: "忽略",
+  questionOtherPlaceholder: "输入其他答案…",
 
   // Composer & Controls
   composerPlaceholder: "输入侧边问题…（{{shortcut}} 发送）",
